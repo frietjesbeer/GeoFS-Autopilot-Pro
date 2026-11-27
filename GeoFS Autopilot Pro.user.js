@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
-// @namespace    https://github.com/bpleeman
-// @version      1.6.5
+// @namespace    https://github.com
+// @version      1.7.0
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
@@ -18,9 +18,9 @@
         LOC_CAPTURE_MAX_HDG: 120,  // ... as long as you are not flying away from the runway
         LOC_K: 50,                 // intercept angle (deg) per NM of cross-track error
         LOC_MIN_INTERCEPT: 8,      // below this intercept angle LOC just tracks instead of holding the heading
-        LOC_TURN_BANK_FRAC: 0.8,   // the turn-in is planned at this fraction of the max bank angle (later, firmer turn)
+        LOC_TURN_BANK_FRAC: 0.72,  // the turn-in is planned at this fraction of the max bank angle (margin to tighten if late)
         LOC_MIN_BANK: 10,          // during the turn the bank adapts between this and the max bank (wind, early/late start)
-        LOC_LEAD_LAG_S: 4,         // extra lead for the autopilot's roll-in time (starts the turn a bit earlier)
+        LOC_LEAD_LAG_S: 6,         // extra lead for the autopilot's roll-in time (starts the turn a bit earlier)
         LOC_RESYNC_NM: 10,         // inside this distance LOC silently re-aligns itself if it stops converging
         LOC_MAX_INTERCEPT: 35,     // max intercept angle
         LOC_MIN_JOIN_NM: 8,        // only keep the current heading if it meets the centreline at least this far before the ILS
@@ -56,17 +56,36 @@
         PG_RATE: 0.8,              // max elevator change per second
         PG_CAPTURE: 2.5,           // altitude capture: target V/S = ft to go x this (ft/min), smooth level-off
         ENGAGE_BLEND: false,       // (v1.4.9 attempt, replaced by OWN_PITCH)
-        // ---- own pitch control (v1.6.5): the script flies the elevator itself for V/S, ALT and GS;
+        // ---- own pitch control (v1.5.1): the script flies the elevator itself for V/S, ALT and GS;
         //      GeoFS keeps doing heading/bank and throttle. Tuned on a model fitted to logged Concorde data.
         OWN_PITCH: true,
         // ---- sensitivity (all aircraft): GeoFS's own AP gains x this, outputs move smoothly (no abrupt corrections)
-        SENS_PITCH: 1.4,           // V/S -> pitch loop (classic mode); the elevator loop itself is left as GeoFS has it
+        SENS_PITCH: 1.4,           // V/S -> pitch loop (classic mode)
+        SENS_ELEV: 1.0,            // pitch -> elevator loop (classic mode): faster correction of pitch disturbances (flaps, gear)
+        // per aircraft (name contains, lower case): elevator loop x this instead of SENS_ELEV.
+        // Measured live on 26-27 Nov 2026 (flaps/gear, V/S steps, alt capture, turns) - see the tuning report.
+        SENS_ELEV_AIRCRAFT: {
+            '737': 3, 'a380': 1.5, 'a350': 2, '777': 2, 'dc-10': 1, 'dc-3': 2, 'dhc6': 2, 'dhc-2': 0.6, 'pc-7': 2,
+            'phenom': 2, 'f-16': 1, 'f/a-18': 2, 'su-35': 2, 'rafale': 2, 'baron': 1, 'cessna 172': 1, 'cessna 152': 1,
+            'pa-28': 1, 'cub': 1,
+        },
+        SENS_PITCH_AIRCRAFT: {},   // per aircraft (name contains): V/S -> pitch loop x this instead of SENS_PITCH
         SENS_ROLL: 1.4,            // heading -> bank loop (all aircraft)
         SENS_AILERON: 1.2,         // bank -> aileron loop (all aircraft)
         SMOOTH_PITCH_RATE: 0,      // 0 = elevator not rate limited (limiting GeoFS's elevator loop made it unstable in tests)
         SMOOTH_ROLL_RATE: 0.8,     // ailerons move at most this much per second
-        SENS_GUARD_ON: 0.02,       // output see-saws more than this (rms) -> that axis's gain is lowered automatically
-        SENS_GUARD_OFF: 0.006,
+        // see-saw guard (v1.7): only a real oscillation counts - at least GUARD_EXTREMES turning points within GUARD_WINDOW_S,
+        // each swing >= GUARD_AMP x (the axis factor), period 0.5-3.3 s, and nothing changed (targets, engage, flaps,
+        // gear) in the last GUARD_QUIET_S (half-periods 0.25-5 s). Then that axis is softened by GUARD_STEP (never below GUARD_FLOOR x its factor).
+        GUARD: true,
+        GUARD_AMP: 0.05,           // x sqrt(axis factor): a stronger axis may move more before it counts as see-saw
+        GUARD_EXTREMES: 6,
+        GUARD_WINDOW_S: 20,
+        GUARD_QUIET_S: 5,
+        GUARD_STEP: 0.15,
+        GUARD_FLOOR: 0.5,
+        GUARD_COOLDOWN_S: 6,
+        GUARD_RECOVER_AFTER_S: 40,
         CONCORDE_MODE: ['concorde'],   // aircraft (name contains) that get the Concorde mode: own pitch control, PID priming,
                                        // smooth V/S capture. All others fly GeoFS's own pitch logic, as before the Concorde work.
         OP_KQ: { concorde: 50, default: 50 },   // pitch rate (deg/s) per unit elevator at 220 kts (learnt in flight)
@@ -87,7 +106,7 @@
         OP_GUARD_RATE: 0.5,        // how fast the gains are lowered while it see-saws (per s)
         OP_GUARD_AFTER_S: 10,      // the guard is not active in the first seconds after engaging (take-over moves the yoke)
         ENGAGE_MATCH_FRAMES: 8,    // frames used to match the elevator PID to your stick
-        JOYSTICK_OVERRIDE: true,   // AP on: joystick/throttle/pedals cannot fight the autopilot (set false to test without)
+        JOYSTICK_OVERRIDE: true,
         OVERRIDE_THROTTLE: true,
         TICK_MS: 100
     };
@@ -116,6 +135,8 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
+    S.version = '1.7.0';
+    S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
     const style = document.createElement('style');
@@ -815,6 +836,10 @@
                 if (!startLNAV()) { const b = $('.geofs-autopilot-NAV'); if (b) { b.style.outline = '2px solid #ff4a3d'; setTimeout(() => b.style.outline = '', 500); } }
                 return origSetMode.call(this, 'HDG');
             }
+            // NAV only ends when YOU press HDG (or type a heading); GeoFS itself switching to HDG when the
+            // flight plan moves to the next waypoint no longer turns NAV off
+            if (S.lnav && performance.now() - (S.userHdgT || -1e9) > 800) return origSetMode.call(this, 'HDG');
+            if (S.lnav) log('NAV off: HDG selected');
             S.lnav = false;
             return origSetMode.apply(this, arguments);
         };
@@ -841,7 +866,7 @@
             S.apThrottle = false; S.apThr = null; S.lastFrame = 0; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
             if (concordeMode()) { try { primePIDs(this); } catch (e) { console.warn('[AP+] prime PIDs', e); } }
             log(concordeMode() ? 'Concorde mode' : 'classic mode (GeoFS pitch logic)');
-            S.apVals = null; S.sm = null; S.engageT = performance.now(); S.userElev = {}; S.engageFrames = 0; S.engageF = null; S.op = null;
+            S.apVals = null; S.sm = null; S.cem = { n: 0 }; S.engageT = performance.now(); S.userElev = {}; S.engageFrames = 0; S.engageF = null; S.op = null;
             writeDisplays();
             log('AP engaged with', Object.assign({}, S.tgt));
             return r;
@@ -876,7 +901,16 @@
             let savedVs;
             const gsActive = S.gs === 'captured' && S.gsVs !== null;
             if (gsActive) { S.vsCmd = S.gsVs; S.lastVsT = performance.now(); }   // hand back smoothly after GS
-            if (this.on && !gsActive && S.tgt.altitude !== null && concordeMode()) {   // classic mode: V/S untouched, as v1.3.1
+            if (this.on && !gsActive && S.tgt.altitude !== null && !concordeMode()) {
+                // classic mode: GeoFS flies the V/S exactly as set, also when that points AWAY from the selected altitude
+                // (seen: +1500 fpm while 3000 ft above the target). Only the sign is corrected; GeoFS still captures itself.
+                const diff = S.tgt.altitude - (altFt() || 0);
+                const vsv = Number(this.values.verticalSpeed);
+                if (Math.abs(diff) > 100 && isFinite(vsv) && vsv !== 0 && Math.sign(vsv) !== Math.sign(diff)) {
+                    savedVs = this.values.verticalSpeed; this.values.verticalSpeed = -vsv;
+                }
+            }
+            if (this.on && !gsActive && S.tgt.altitude !== null && concordeMode()) {
                 const cur = altFt();
                 if (cur !== null) {
                     const diff = S.tgt.altitude - cur;
@@ -890,8 +924,14 @@
                     const now = performance.now();
                     const dts = S.lastVsT ? clamp((now - S.lastVsT) / 1000, 0, 0.25) : 0;
                     S.lastVsT = now;
-                    if (S.vsCmd === null || dts === 0) S.vsCmd = Number(av().verticalSpeed) || want;
-                    S.vsCmd += clamp(want - S.vsCmd, -CFG.VS_SLEW * dts, CFG.VS_SLEW * dts);
+                    if (S.vsCmd === null || dts === 0) {
+                        // start from the present V/S, but never from one that points away from the altitude or exceeds the selected V/S
+                        let v0 = Number(av().verticalSpeed) || 0;
+                        if (Math.sign(v0) !== Math.sign(diff) && Math.abs(diff) > 200) v0 = 0;
+                        S.vsCmd = clamp(v0, -Math.max(mag, 1000), Math.max(mag, 1000));
+                    }
+                    const slew = Math.sign(S.vsCmd) !== Math.sign(want) && Math.abs(S.vsCmd) > 300 ? CFG.VS_SLEW * 3 : CFG.VS_SLEW;
+                    S.vsCmd += clamp(want - S.vsCmd, -slew * dts, slew * dts);
                     savedVs = this.values.verticalSpeed;
                     this.values.verticalSpeed = S.vsCmd;
                     }
@@ -918,6 +958,7 @@
                 }
                 const cmd = Object.assign({}, S.apVals);
                 if (!CFG.OVERRIDE_THROTTLE) delete cmd.throttle;
+                classicEngageMatch(this, c, before, cmd);
                 smoothOutputs(c, before, cmd);
                 engageBlend(this, c, before, cmd);
                 try { ownPitch(this, c, before, cmd); } catch (e) { console.warn('[AP+] own pitch', e); }
@@ -1025,7 +1066,7 @@
             }
         } catch (e) {}
     }
-    (function loop() { pitchMonitor(); requestAnimationFrame(loop); })();
+    (function loop() { pitchMonitor(); try { maneuverCheck(); } catch (e) {} requestAnimationFrame(loop); })();
 
     function setElev(c, cmd, x) {
         cmd.pitch = x; c.pitch = x;
@@ -1104,6 +1145,12 @@
     // ---- sensitivity: GeoFS's PID gains per aircraft x SENS (originals kept), with an automatic back-off when it see-saws
     const PID_BASE = {};
     const SENS_LIVE = {};    // per aircraft: { p, r } current multipliers (lowered by the guard if needed)
+    S.pidBase = PID_BASE; S.sensLive = SENS_LIVE;
+    function perAircraft(map, name, dflt) {
+        let v = dflt; const n = name.toLowerCase();
+        for (const k in (map || {})) if (n.includes(k.toLowerCase())) v = map[k];
+        return v;
+    }
     function applySensitivity(A) {
         const P = A.PIDs; if (!P) return;
         const name = acName() || '?';
@@ -1112,13 +1159,31 @@
             ['pitchAngle', 'elevatorPitch', 'bankAngle', 'aileronsRoll'].forEach(k => {
                 if (P[k] && isFinite(P[k]._kp)) PID_BASE[name][k] = { kp: P[k]._kp, ki: P[k]._ki };
             });
-            SENS_LIVE[name] = { p: CFG.SENS_PITCH, r: CFG.SENS_ROLL };
-            log('sensitivity: pitch x' + CFG.SENS_PITCH + ', roll x' + CFG.SENS_ROLL + ' for', name);
         }
+        if (!SENS_LIVE[name]) SENS_LIVE[name] = { gp: 1, gr: 1 };
         const B = PID_BASE[name], L = SENS_LIVE[name];
-        const fp = concordeMode() ? 1 : L.p;      // the Concorde's pitch is flown by the own controller
+        const E = perAircraft(CFG.SENS_ELEV_AIRCRAFT, name, CFG.SENS_ELEV);
+        const Pv = perAircraft(CFG.SENS_PITCH_AIRCRAFT, name, CFG.SENS_PITCH);
+        const sig = E + '/' + Pv;
+        if (L.logged !== sig) { L.logged = sig; log('sensitivity for', name + ': elevator x' + E + ', V/S x' + Pv + ', roll x' + CFG.SENS_ROLL); }
+        L.E = E; L.Pv = Pv;
         const set = (k, f) => { if (P[k] && B[k]) { P[k]._kp = B[k].kp * f; P[k]._ki = B[k].ki * f; } };
-        set('pitchAngle', fp); set('elevatorPitch', 1); set('bankAngle', L.r); set('aileronsRoll', 1 + (CFG.SENS_AILERON - 1) * (L.r - 1) / Math.max(1e-6, CFG.SENS_ROLL - 1));
+        // the guard scales every factor proportionally (gp/gr = 1 when it never fired) - per-aircraft values are never replaced
+        const own = concordeMode();
+        set('pitchAngle', own ? 1 : Pv * L.gp);
+        set('elevatorPitch', own ? 1 : E * L.gp);
+        set('bankAngle', CFG.SENS_ROLL * L.gr);
+        set('aileronsRoll', CFG.SENS_AILERON * L.gr);
+    }
+    // anything that legitimately moves the controls: target changes, engage, flaps, gear
+    function maneuverCheck() {
+        const A = ap(), c = window.controls || {};
+        let fl = '', gr = '';
+        try { const f = c.flaps; fl = f && typeof f === 'object' ? [f.target, f.positionTarget, f.position].join(',') : String(f); } catch (e) {}
+        try { const g = c.gear; gr = g && typeof g === 'object' ? [g.target, g.position].join(',') : String(g); } catch (e) {}
+        const t = S.tgt || {};
+        const sig = [A && A.on, t.altitude, t.verticalSpeed, t.speed, Math.round((t.course || 0) / 5), S.loc, S.gs, fl, gr].join('|');
+        if (sig !== S.manSig) { S.manSig = sig; S.manT = performance.now(); }
     }
     // outputs never jump: elevator / ailerons follow the AP at a limited rate, starting from your stick at engage
     function smoothOutputs(c, before, cmd) {
@@ -1131,26 +1196,73 @@
         S.sm.t = now;
         const name = acName() || '?', L = SENS_LIVE[name];
         [['pitch', CFG.SMOOTH_PITCH_RATE, 'p'], ['roll', CFG.SMOOTH_ROLL_RATE, 'r']].forEach(([k, rate, axis]) => {
-            if (k === 'pitch' && (concordeMode() || !(rate > 0))) return;   // own pitch control has its own smoothing
+            if (k === 'pitch' && concordeMode()) return;            // own pitch control has its own smoothing and guard
             let want = cmd[k];
             if (k === 'pitch' && typeof want !== 'number' && typeof cmd.rawPitch === 'number') want = cmd.rawPitch;
             if (typeof want !== 'number') return;
             const a = S.sm.ax[k];
-            a.v += clamp(want - a.v, -rate * dt, rate * dt);
+            a.v = rate > 0 ? a.v + clamp(want - a.v, -rate * dt, rate * dt) : want;
             cmd[k] = a.v; c[k] = a.v;
             if (k === 'pitch' && typeof cmd.rawPitch === 'number') { cmd.rawPitch = a.v; c.rawPitch = a.v; }
-            // see-saw guard: lower this axis's gain while the output keeps going up and down
-            if (a.lp === null) a.lp = a.v;
-            a.lp += (a.v - a.lp) * Math.min(1, dt / 1.5);
-            const hp = a.v - a.lp; a.hp2 += (hp * hp - a.hp2) * Math.min(1, dt / 2);
-            if (!L || dt <= 0 || now - (S.engageT || 0) < 10000) return;
-            const rms = Math.sqrt(a.hp2), base = axis === 'p' ? CFG.SENS_PITCH : CFG.SENS_ROLL;
-            if (rms > CFG.SENS_GUARD_ON) {
-                const old = L[axis];
-                L[axis] = Math.max(0.6, L[axis] * (1 - 0.3 * dt));
-                if (old >= base * 0.95 && L[axis] < base * 0.95) log('sensitivity: ' + k + ' see-saw, gain lowered');
-            } else if (rms < CFG.SENS_GUARD_OFF) L[axis] = Math.min(base, L[axis] * (1 + 0.01 * dt));
+            if (CFG.GUARD && L) guardAxis(L, axis, a, now);
         });
+    }
+
+    // see-saw detector on one output (elevator 'p' or aileron 'r')
+    function guardAxis(L, axis, a, now) {
+        const factor = axis === 'p' ? (L.E || 1) * (L.Pv || 1) / (CFG.SENS_PITCH || 1) : CFG.SENS_ROLL;
+        const amp = CFG.GUARD_AMP * Math.sqrt(Math.max(1, factor));
+        if (!a.ext) { a.ext = []; a.dir = 0; a.peak = a.v; a.hi = a.v; a.lo = a.v; }
+        // track turning points with hysteresis = amp
+        if (a.dir === 0) {
+            a.hi = Math.max(a.hi, a.v); a.lo = Math.min(a.lo, a.v);
+            if (a.v - a.lo > amp) { a.dir = 1; a.peak = a.v; }
+            else if (a.hi - a.v > amp) { a.dir = -1; a.peak = a.v; }
+        } else if (a.dir > 0) {
+            if (a.v > a.peak) a.peak = a.v;
+            else if (a.v < a.peak - amp) { a.ext.push(now); a.dir = -1; a.peak = a.v; }
+        } else {
+            if (a.v < a.peak) a.peak = a.v;
+            else if (a.v > a.peak + amp) { a.ext.push(now); a.dir = 1; a.peak = a.v; }
+        }
+        const win = CFG.GUARD_WINDOW_S * 1000;
+        while (a.ext.length && now - a.ext[0] > win) a.ext.shift();
+        const key = 'g' + axis, lastKey = 'last' + axis;
+        const quiet = now - (S.manT || 0) > CFG.GUARD_QUIET_S * 1000;
+        if (quiet && a.ext.length >= CFG.GUARD_EXTREMES) {
+            let ok = true;
+            for (let i = 1; i < a.ext.length; i++) { const half = (a.ext[i] - a.ext[i - 1]) / 1000; if (half < 0.25 || half > 5) { ok = false; break; } }
+            if (ok && now - (L[lastKey] || 0) > CFG.GUARD_COOLDOWN_S * 1000 && L[key] > CFG.GUARD_FLOOR + 1e-6) {
+                L[key] = Math.max(CFG.GUARD_FLOOR, L[key] * (1 - CFG.GUARD_STEP));
+                L['cap' + axis] = L[key];            // it see-sawed above this level: do not climb back over it this session
+                L[lastKey] = now; a.ext = [];
+                log('sensitivity: ' + (axis === 'p' ? 'pitch' : 'roll') + ' see-saw, softened to ' + Math.round(L[key] * 100) + '%');
+            }
+        }
+        const cap = L['cap' + axis] || 1;
+        if (L[key] < cap && now - (L[lastKey] || 0) > CFG.GUARD_RECOVER_AFTER_S * 1000) L[key] = Math.min(cap, L[key] + 0.002);
+    }
+
+    // classic mode engage: GeoFS starts its elevator PID from 0 -> the nose drops on aircraft that fly with a lot of
+    // elevator (A380 ~0.3). For the first frames the PID integral is set so that its output equals the elevator you had.
+    function classicEngageMatch(A, c, before, cmd) {
+        if (concordeMode() || !S.cem) return;
+        if (S.cem.n >= 8) { S.cem = null; return; }
+        S.cem.n++;
+        const ep = A.PIDs && A.PIDs.elevatorPitch;
+        const k = typeof cmd.rawPitch === 'number' ? 'rawPitch' : (typeof cmd.pitch === 'number' ? 'pitch' : null);
+        if (!k || !ep || !('_integral' in ep) || typeof before[k] !== 'number') return;
+        if (S.cem.u === undefined) S.cem.u = before[k];
+        const u = S.cem.u;
+        const out = clamp(ep._kp * (ep._setPoint - ep._previousInput) + ep._integral, -1, 1);
+        let f = Math.abs(out) > 0.02 ? cmd[k] / out : (S.cem.f || 1);
+        if (!isFinite(f) || f < 0.1 || f > 5) f = S.cem.f || 1;
+        S.cem.f = f;
+        ep._integral = clamp(ep._integral + (u - cmd[k]) / f, -1, 1);
+        if (S.cem.n === 1) log('engage: elevator taken over at', u.toFixed(3) + ' (AP wanted', cmd[k].toFixed(3) + ', scale', f.toFixed(2) + ')');
+        cmd[k] = u; c[k] = u;
+        if (S.apVals) S.apVals[k] = u;
+        if (k === 'rawPitch') { cmd.pitch = u; c.pitch = u; }
     }
 
     // split throttle levers (left/right or per engine) would otherwise keep the user's lever position
@@ -1234,6 +1346,9 @@
         }
     }
 
+    if (typeof document.addEventListener === 'function') ['pointerdown', 'mousedown', 'click', 'touchstart'].forEach(ev => document.addEventListener(ev, e => {
+        try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-HDG')) S.userHdgT = performance.now(); } catch (x) {}
+    }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
-    log('loaded v1.6.5');
+    log('loaded v1.7.0');
 })();
