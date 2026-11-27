@@ -41,6 +41,9 @@ Autopilot off but both the Localizer and Glideslope are available.
 Autopilot on with both the Localizer and Glideslope armed, which means they will automatically capture as soon as they're available.
 
 
+# Current support
+
+The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight.
 
 # How do the Localizer and Glideslope work?
 
