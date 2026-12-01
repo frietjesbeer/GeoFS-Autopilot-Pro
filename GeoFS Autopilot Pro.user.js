@@ -1,12 +1,21 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
-// @namespace    https://github.com
-// @version      1.7.0
+// @namespace    https://github.com/bpleeman
+// @version      1.8.1
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
+// Changelog
+// v1.8.1: fix LOC switching back to the selected heading every few seconds (selected heading only used once and only if it converges; re-align at most once a minute; steadier cross-track rate)
+// v1.8.0: LOC in a turn keeps turning to the selected heading and holds it until turn-in; flight-plan ALT/SPD/V/S are notes only
+// v1.7.9: NAV direct-to stays a true direct until the aircraft points at the waypoint; leg join damped (no S-curves)
+// v1.7.8: knots<->mach conversion; V/S alone decides climb/descent (V/S 0 = hold, ALT = level-off only, no sign flips); gentle V/S changes above FL100 AGL
+// v1.7.7: NAV turn anticipation on by default (big turns at high speed start early enough to roll out on the next leg)
+// v1.7.6: NAV follows the line between waypoints (direct-to = leg from the present position), waypoints sequence on along-track distance
+// v1.7.5: LOC join damped (cross-track rate, 12 s look-ahead): overshoot after the turn-in roughly halved or less
+// v1.7.4: NAV lead-turn - next waypoint at max(0.8 NM, 15 s at ground speed) before the active one (+ behind-safety)
 
 (function () {
     'use strict';
@@ -17,6 +26,8 @@
         LOC_CAPTURE_MAX_DEV: 45,   // LOC captures anywhere within this angle from the runway axis (inside the range)
         LOC_CAPTURE_MAX_HDG: 120,  // ... as long as you are not flying away from the runway
         LOC_K: 50,                 // intercept angle (deg) per NM of cross-track error
+        LOC_KEEP_SELECTED_HDG: true, // LOC pressed during a turn: finish the turn to the selected heading, hold it until turn-in
+        LOC_TD: 12,                // damping: cross-track error is predicted this many seconds ahead (no overshoot)
         LOC_MIN_INTERCEPT: 8,      // below this intercept angle LOC just tracks instead of holding the heading
         LOC_TURN_BANK_FRAC: 0.72,  // the turn-in is planned at this fraction of the max bank angle (margin to tighten if late)
         LOC_MIN_BANK: 10,          // during the turn the bank adapts between this and the max bank (wind, early/late start)
@@ -33,11 +44,19 @@
         GS_SLEW_FPM_S: 400,        // max change of the V/S command per second
         GS_VS_MIN: -2500,
         GS_VS_MAX: 0,              // never climb on the glideslope: too low = hold altitude until the path comes down
+        FP_VALUES_ARE_NOTES: true, // ALT / SPD / V/S entered in the GeoFS flight plan are not applied to the AP
         DISARM_ON_DISCONNECT_NM: 5,// AP disconnect closer than this to the ILS -> LOC/GS switch off
         DEFAULT_SLOPE_DEG: 3,
         NAVAID_ELEV_IS_METERS: true,
-        LNAV_WP_PASS_NM: 0.3,      // minimum distance at which a waypoint counts as passed (turns are anticipated, fly-by)
-        LNAV_BANK_FRAC: 0.95,      // turn radius for waypoint anticipation uses this fraction of the max bank
+        LNAV_LEAD_S: 15,           // lead-turn: switch to the next waypoint this many seconds (at ground speed) before it...
+        LNAV_LEAD_MIN_NM: 0.8,     // ...but at least this far out
+        LNAV_BEHIND_SAFETY: true,  // waypoint passed abeam (along the leg) -> switch too, so it never circles a missed waypoint
+        LNAV_TURN_ANTICIPATION: true,  // also start big turns early enough to roll out on the next leg (lead >= R x tan(turn/2))
+        LNAV_LEG_TRACKING: true,   // follow the line between the waypoints (not just straight at the active one)
+        LNAV_LOOKAHEAD_S: 30,      // cross-track correction: aim at a point this many seconds ahead on the leg...
+        LNAV_LOOKAHEAD_MIN_NM: 0.8,// ...at least this far
+        LNAV_MAX_INTERCEPT: 45,    // max angle to rejoin the leg
+        LNAV_BANK_FRAC: 0.95,      // turn radius for turn anticipation uses this fraction of the max bank
         PRIME_PIDS: true,          // on engage: start GeoFS's pitch regulators from the current attitude/elevator (no leftover pull)
         // GeoFS's own pitch regulators are far too weak for some aircraft (slow, oscillating V/S).
         // Tuned live on the Concorde: elevator loop stronger, V/S -> pitch loop calmer.
@@ -45,6 +64,10 @@
         PITCH_TUNE: { elevKp: 0.03, elevKi: 0.005, vsKp: 0.004 },
         ALT_CAPTURE_DECEL: 35,     // altitude capture: V/S is reduced at most this fast (ft/min per second) -> smooth level-off
         VS_SLEW: 200,
+        ALT_HOLD_VS: 500,          // V/S 0 = altitude hold: corrections back to the held altitude at most this fast
+        VS_SMOOTH_FROM_AGL: 8000,  // above this height (AGL) V/S changes are made gentler...
+        VS_SMOOTH_FULL_AGL: 10000, // ...fully gentle above this (FL100 AGL); below 8000 ft AGL as before (take-off!)
+        VS_SMOOTH_SLEW: 80,        // ft/min per second for V/S changes when fully gentle
         ALT_HOLD_GAIN: 7,          // Concorde mode: ft/min per ft off the selected altitude near it (was 4: faster corrections)              // commanded V/S never jumps: max change in ft/min per second
         PITCH_GUARD: false,        // emergency elevator takeover when the GeoFS AP loses pitch control (fights GeoFS, off by default)
         PG_VS_ERR: 1500,           // ... when V/S is this far (ft/min) from the target ...
@@ -107,6 +130,10 @@
         OP_GUARD_AFTER_S: 10,      // the guard is not active in the first seconds after engaging (take-over moves the yoke)
         ENGAGE_MATCH_FRAMES: 8,    // frames used to match the elevator PID to your stick
         JOYSTICK_OVERRIDE: true,
+        SYNC_INDICATOR: true,      // ELEV / THR bars: put your stick and throttle on the AP's position before disconnecting
+        SYNC_MARGIN: 0.02,         // matched within 2 % of the full range
+        SYNC_SCALE: 0.85,          // size of the sync bars
+        SYNC_ELEV_UP_IS_PULL: true,// elevator bar: top = pull (nose up)   // AP on: joystick/throttle/pedals cannot fight the autopilot (set false to test without)
         OVERRIDE_THROTTLE: true,
         TICK_MS: 100
     };
@@ -135,7 +162,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.7.0';
+    S.version = '1.8.1';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -176,6 +203,26 @@
         const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
         const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
         return 2 * 3440.065 * Math.asin(Math.min(1, Math.sqrt(h)));
+    }
+    // point at distance nm on initial bearing brg from p (great circle)
+    function destPoint(p, brg, nm) {
+        const d = nm / 3440.065, t = rad(brg), la1 = rad(p.lat), lo1 = rad(p.lon);
+        const la2 = Math.asin(Math.sin(la1) * Math.cos(d) + Math.cos(la1) * Math.sin(d) * Math.cos(t));
+        const lo2 = lo1 + Math.atan2(Math.sin(t) * Math.sin(d) * Math.cos(la1), Math.cos(d) - Math.sin(la1) * Math.sin(la2));
+        return { lat: deg(la2), lon: ((deg(lo2) + 540) % 360) - 180 };
+    }
+    // position relative to the great-circle leg from -> to: cross-track (NM, + = right of the leg),
+    // along-track from 'from' (NM), remaining along the leg (NM) and the leg's course at the abeam point
+    function legGeometry(from, to, me) {
+        const R = 3440.065;
+        const d13 = distNm(from, me) / R, t13 = rad(bearingDeg(from, me)), t12 = rad(bearingDeg(from, to));
+        const xt = Math.asin(clamp(Math.sin(d13) * Math.sin(t13 - t12), -1, 1));
+        let at = Math.acos(clamp(Math.cos(d13) / Math.max(1e-9, Math.cos(xt)), -1, 1));
+        if (Math.cos(t13 - t12) < 0) at = -at;                       // behind the start of the leg
+        const legLen = distNm(from, to);
+        const atNm = at * R, abeam = destPoint(from, deg(t12), atNm);
+        const crs = atNm < legLen - 0.05 ? bearingDeg(abeam, to) : bearingDeg(from, to) ;
+        return { xtk: xt * R, along: atNm, remain: legLen - atNm, legLen, crs };
     }
     function bearingDeg(a, b) {
         const dLon = rad(b.lon - a.lon);
@@ -255,8 +302,9 @@
         let elev = Number(n.elevation !== undefined ? n.elevation : (n.elev !== undefined ? n.elev : n.alt));
         if (!isFinite(elev)) elev = 0;
         const elevFt = CFG.NAVAID_ELEV_IS_METERS ? elev * M_TO_FT : elev;
-        if (S.loggedNavaid !== n) {
-            S.loggedNavaid = n; S.locPhase = null; S.crab = 0;
+        const nKey = (n.id || n.name || '') + '|' + lat.toFixed(5) + '|' + lon.toFixed(5);
+        if (S.loggedNavaid !== nKey) {
+            S.loggedNavaid = nKey; S.locPhase = null; S.crab = 0;
             log('ILS tuned:', n.id || n.name || n.frequency, { lat, lon, course: Number(course), slope, elevRaw: elev, elevFt: Math.round(elevFt), keys: Object.keys(n) });
         }
         return { nav: n, lat, lon, course: wrap360(Number(course)), slope, elevFt };
@@ -402,7 +450,9 @@
         g.err <= CFG.GS_CAPTURE_BELOW_FT && g.err >= -CFG.GS_CAPTURE_ABOVE_FT;
 
     function captureLOC(g) {
-        S.loc = 'captured'; S.lnav = false; S.locPhase = null; S.locWatch = null;
+        // the heading you had selected (HDG bug / NAV course) when LOC captured: it keeps turning to that one first
+        S.locSelHdg = S.tgt.course !== null && isFinite(S.tgt.course) ? Number(S.tgt.course) : null;
+        S.loc = 'captured'; S.lnav = false; S.locPhase = null; S.locWatch = null; S.xtkPrev = null; S.xtkRate = null;
         log('LOC captured at', g.d.toFixed(1), 'NM, xtk', Math.round(g.xtk * NM_TO_M), 'm');
     }
     function captureGS(g) {
@@ -484,8 +534,19 @@
             const needDir = Math.sign(angDiff(g.ils.course, trk === null ? 0 : trk));
             const lateTurn = converging && Math.abs(ia) > 20 && !(joinsEarly && Math.abs(xtkM) > turnLeadM(ia));
             let rollOut = false;
-            if (S.locPhase === null && turningDir !== 0 && ph !== null && !(lateTurn && turningDir === needDir)) {
-                if (!S.locRollOut) { S.locRollOut = true; log('LOC: rolling out on the present heading first'); }
+            let sel = CFG.LOC_KEEP_SELECTED_HDG && S.locPhase === null ? S.locSelHdg : null;
+            if (sel !== null) {
+                const iaSel = angDiff(sel, g.ils.course);                    // the selected heading must bring you to the centreline
+                const conv = Math.sign(iaSel) === Math.sign(g.xtk) && Math.abs(iaSel) >= CFG.LOC_MIN_INTERCEPT && Math.abs(iaSel) <= 100;
+                if (!conv || Math.abs(xtkM) <= turnLeadM(iaSel)) { sel = null; S.locSelHdg = null; }   // not useful / turn-in point reached
+            }
+            const toSel = sel !== null && ph !== null && Math.abs(angDiff(sel, ph)) > 3;
+            if (S.locPhase === null && ph !== null && (turningDir !== 0 || toSel) && !(lateTurn && turningDir === needDir)) {
+                if (!S.locRollOut) {
+                    S.locRollOut = true;
+                    log(sel !== null ? 'LOC: flying the selected heading ' + Math.round(sel) + ' first, holding it until the turn-in point'
+                                     : 'LOC: rolling out on the present heading first');
+                }
                 rollOut = true;
             } else S.locRollOut = false;
             const closing = Math.sign(ia) === Math.sign(g.xtk) && Math.abs(ia) >= CFG.LOC_MIN_INTERCEPT;
@@ -495,8 +556,9 @@
                 log('LOC: turning to a 90° intercept heading', S.locHold + ', holding it until the turn-in point');
             }
             if (S.locPhase === null && !rollOut) {
+                S.locSelHdg = null;                                              // used for the first decision only (not after a re-align)
                 if (converging && joinsEarly && Math.abs(xtkM) > turnLeadM(ia) && ph !== null) {
-                    S.locPhase = 'hold'; S.locHold = Math.round(ph) % 360;
+                    S.locPhase = 'hold'; S.locHold = Math.round(sel !== null && Math.abs(angDiff(sel, ph)) <= 5 ? wrap360(sel) : ph) % 360;
                     log('LOC: holding heading', S.locHold, 'until the turn-in point');
                 } else if (converging && Math.abs(ia) > 20 && ph !== null) {
                     S.locPhase = 'turn'; S.locBank = null; S.locTurnHdg = ph;
@@ -513,10 +575,23 @@
                 log('LOC: turning in,', Math.round(xtkM), 'm from the centreline, bank', Math.round(P.bank) + '°, radius', Math.round(P.R), 'm');
             }
 
-            const corr = clamp(g.xtk * CFG.LOC_K, -CFG.LOC_MAX_INTERCEPT, CFG.LOC_MAX_INTERCEPT);
+            // cross-track rate (NM/s, filtered) -> aim at where the error will be in LOC_TD s: damps the final join
+            // rate measured over >= 0.5 s (single frames are noisy), limited to what the aircraft can physically do
+            if (!S.xtkPrev || typeof S.xtkPrev !== 'object') S.xtkPrev = { x: g.xtk, t: now };
+            else if (now - S.xtkPrev.t >= 500) {
+                const maxR = Math.max(60, groundSpeedKts()) / 3600;                 // NM/s
+                const rate = clamp((g.xtk - S.xtkPrev.x) / ((now - S.xtkPrev.t) / 1000), -maxR, maxR);
+                S.xtkRate = S.xtkRate === undefined || S.xtkRate === null ? rate : S.xtkRate + (rate - S.xtkRate) * 0.35;
+                S.xtkPrev = { x: g.xtk, t: now };
+            }
+            const xtkPred = g.xtk + (S.xtkRate || 0) * CFG.LOC_TD;
+            // damping: aim at the predicted error when it is smaller; if it would cross the centreline, just fly the
+            // course (never steer the other way before crossing - that made it weave)
+            const xtkUse = Math.sign(xtkPred) !== Math.sign(g.xtk) ? 0 : (Math.abs(xtkPred) < Math.abs(g.xtk) ? xtkPred : g.xtk);
+            const corr = clamp(xtkUse * CFG.LOC_K, -CFG.LOC_MAX_INTERCEPT, CFG.LOC_MAX_INTERCEPT);
             const trackHdg = wrap360(g.ils.course + corr + S.crab);     // fly the track, not the heading (wind)
             let hdg;
-            if (rollOut) hdg = wrap360(ph);
+            if (rollOut) hdg = wrap360(sel !== null ? sel : ph);
             else if (S.locPhase === 'hold') hdg = S.locHold;
             else if (S.locPhase === 'turn') {
                 // a steady, constant-bank turn: the commanded heading walks towards the centreline at the planned rate
@@ -530,7 +605,7 @@
                     else if (bankReq > P.bank) P = turnPlan(bankReq);
                     S.locBank = P.bank;
                 } else if (S.locBank) P = turnPlan(S.locBank);
-                const finalHdg = wrap360(g.ils.course + S.crab + clamp(g.xtk * CFG.LOC_K, -5, 5));
+                const finalHdg = wrap360(g.ils.course + S.crab + clamp(xtkUse * CFG.LOC_K, -5, 5));
                 const rem = angDiff(finalHdg, S.locTurnHdg);
                 if (Math.abs(rem) < 3) { S.locPhase = 'track'; hdg = trackHdg; log('LOC: on course,', Math.round(xtkM), 'm from the centreline'); }
                 else {
@@ -546,8 +621,10 @@
                     if (!S.locWatch) S.locWatch = { t: now, x: Math.abs(xtkM) };
                     else if (now - S.locWatch.t > 8000) {
                         if (Math.abs(xtkM) >= S.locWatch.x - 10) {
-                            S.crab = 0; S.locPhase = null;
-                            log('LOC: silent re-align,', Math.round(xtkM), 'm off');
+                            if (now - (S.locRealignT || -1e9) > 60000) {   // at most once a minute
+                                S.locRealignT = now; S.crab = 0; S.locPhase = null;
+                                log('LOC: silent re-align,', Math.round(xtkM), 'm off');
+                            }
                         }
                         S.locWatch = null;
                     }
@@ -601,31 +678,64 @@
         const sel = fpSelectedIndex(wps);
         if (sel && sel.ref !== S.lnavSelRef) {
             S.lnavSelRef = sel.ref;
-            if (sel.i !== S.lnavIdx) { S.lnavIdx = sel.i; log('NAV: direct to selected waypoint #' + (sel.i + 1)); }
+            if (sel.i !== S.lnavIdx) { S.lnavIdx = sel.i; S.lnavFrom = { lat: me.lat, lon: me.lon }; S.lnavFromIdx = sel.i; S.lnavDirect = true; S.lnavXtkPrev = null; log('NAV: direct to selected waypoint #' + (sel.i + 1) + ' (leg from the present position)'); }
         }
         if (S.lnavIdx >= wps.length) { S.lnav = false; log('NAV: end of flight plan'); return; }
         const wp = wps[S.lnavIdx], d = distNm(me, wp), brg = bearingDeg(me, wp);
-        const R = lnavTurnRadiusNm();
-        const trk = S.track !== null ? S.track : planeHeading();
-        const rel = trk === null ? 0 : Math.abs(angDiff(brg, trk));
-        const next = wps[S.lnavIdx + 1];
-        // fly-by: start the turn to the next leg early enough to roll out on it (faster = earlier)
-        let lead = CFG.LNAV_WP_PASS_NM;
-        if (next) {
-            const turn = Math.abs(angDiff(bearingDeg(wp, next), brg));
-            lead = Math.max(lead, R * Math.tan(rad(Math.min(turn, 120) / 2)) + groundSpeedKts() / 3600 * 3);
+        // the leg: from the previous waypoint, or from where you were when you went direct to this waypoint
+        if (!S.lnavFrom || S.lnavFromIdx !== S.lnavIdx) {
+            const fromPrev = S.lnavIdx > 0 && S.lnavFromIdx === S.lnavIdx - 1;
+            S.lnavFrom = fromPrev ? wps[S.lnavIdx - 1] : { lat: me.lat, lon: me.lon };
+            S.lnavDirect = !fromPrev; S.lnavXtkPrev = null;
+            S.lnavFromIdx = S.lnavIdx;
         }
-        const passed = d < lead;
-        // a waypoint inside the turn circle (abeam or behind) can never be reached -> go on instead of circling it
-        const unreachable = d < 2 * R && rel > 75;
-        if (passed || unreachable) {
+        // DIRECT TO: while the aircraft is still turning towards the waypoint, the leg keeps starting at the present
+        // position (pure direct-to). Once the track points at the waypoint (within 5°) the leg is frozen and followed.
+        if (S.lnavDirect) {
+            const t0 = S.track !== null ? S.track : planeHeading();
+            if (t0 === null || Math.abs(angDiff(brg, t0)) > 5) S.lnavFrom = { lat: me.lat, lon: me.lon };
+            else { S.lnavDirect = false; log('NAV: established direct to #' + (S.lnavIdx + 1)); }
+        }
+        const leg = distNm(S.lnavFrom, wp) > 0.3 ? legGeometry(S.lnavFrom, wp, me) : null;
+        // lead-turn: switch to the next waypoint once within the distance flown in LNAV_LEAD_S at the present ground speed
+        const gsRaw = Number(av().groundSpeedKnt);
+        const gs = isFinite(gsRaw) && gsRaw > 0 ? gsRaw : groundSpeedKts();      // fallback: own ground speed from the position
+        let lead = Math.max(CFG.LNAV_LEAD_MIN_NM, gs * CFG.LNAV_LEAD_S / 3600);
+        const isLast = S.lnavIdx >= wps.length - 1;
+        if (CFG.LNAV_TURN_ANTICIPATION && !isLast) {
+            const nxt = wps[S.lnavIdx + 1], inCrs = leg ? bearingDeg(S.lnavFrom, wp) : brg;
+            const turn = Math.abs(angDiff(bearingDeg(wp, nxt), inCrs));
+            lead = Math.max(lead, lnavTurnRadiusNm() * Math.tan(rad(Math.min(turn, 120) / 2)));
+        }
+        // distance still to go ALONG the leg (so a waypoint passed abeam counts as passed, wherever you are sideways)
+        const toGo = leg ? leg.remain : d;
+        const inLead = toGo < lead;
+        const behind = CFG.LNAV_BEHIND_SAFETY && !!leg && leg.remain < 0;
+        if (!isLast && (inLead || behind)) {                                       // only forwards; the last one keeps being flown to
             S.lnavIdx++;
-            if (S.lnavIdx >= wps.length) { S.lnav = false; log('NAV: end of flight plan, holding the present heading'); return; }
-            log('NAV: waypoint #' + S.lnavIdx + (unreachable && !passed ? ' could not be reached in a turn, ' : ' passed, ') + 'next #' + (S.lnavIdx + 1));
+            S.lnavFromIdx = S.lnavIdx - 1;                                         // next leg starts at the waypoint just reached
+            S.lnavFrom = null; S.lnavXtkPrev = null; S.lnavSeqT = performance.now();
+            log('NAV: waypoint #' + S.lnavIdx + (behind && !inLead ? ' passed abeam' : ' reached (lead ' + lead.toFixed(2) + ' NM)') + ', next #' + (S.lnavIdx + 1));
             return;
         }
+        // steering: follow the leg, rejoining it at an angle that shrinks as you get closer to it; wind via the crab angle
+        let track = brg;
+        if (CFG.LNAV_LEG_TRACKING && leg && !(isLast && toGo < lead)) {
+            const look = Math.max(CFG.LNAV_LOOKAHEAD_MIN_NM, gs * CFG.LNAV_LOOKAHEAD_S / 3600);
+            // damping like LOC: use where the cross-track error will be in LOC_TD s when that is closer (no S-curves)
+            const now = performance.now();
+            if (S.lnavXtkPrev && now > S.lnavXtkPrev.t) {
+                const r = (leg.xtk - S.lnavXtkPrev.x) / ((now - S.lnavXtkPrev.t) / 1000);
+                S.lnavXtkRate = S.lnavXtkRate == null ? r : S.lnavXtkRate + (r - S.lnavXtkRate) * Math.min(1, (now - S.lnavXtkPrev.t) / 1000 / 2);
+            } else S.lnavXtkRate = 0;
+            S.lnavXtkPrev = { x: leg.xtk, t: now };
+            const pred = leg.xtk + (S.lnavXtkRate || 0) * CFG.LOC_TD;
+            const xUse = Math.sign(pred) !== Math.sign(leg.xtk) ? pred * 0.5 : (Math.abs(pred) < Math.abs(leg.xtk) ? pred : leg.xtk);
+            track = leg.crs + clamp(-deg(Math.atan2(xUse, look)), -CFG.LNAV_MAX_INTERCEPT, CFG.LNAV_MAX_INTERCEPT);
+        }
+        const brgCmd = wrap360(track + (CFG.LNAV_LEG_TRACKING ? S.crab : 0));
         // write the course directly (setCourse would switch GeoFS to HDG mode and end NAV)
-        const hdg = Math.round(brg * 10) / 10 % 360;
+        const hdg = Math.round(brgCmd * 10) / 10 % 360;
         if (A.mode !== 'HDG' && origSetMode) origSetMode.call(A, 'HDG');
         A.values.course = hdg;
         S.tgt.course = norm('course', hdg);
@@ -647,8 +757,16 @@
             wps.forEach((w, i) => { const d = distNm(me, w); if (d < bd) { bd = d; best = i; } });
             S.lnavIdx = bd < 1.5 ? Math.min(best + 1, wps.length - 1) : best;
         }
+        // leg start: on the route already (close to the leg from the previous waypoint) -> rejoin that leg,
+        // otherwise (or after selecting a waypoint) fly a direct leg from the present position
+        S.lnavFrom = { lat: me.lat, lon: me.lon }; S.lnavFromIdx = S.lnavIdx; S.lnavDirect = true; S.lnavXtkPrev = null;
+        let how = 'direct from the present position';
+        if (!sel && S.lnavIdx > 0) {
+            const g = legGeometry(wps[S.lnavIdx - 1], wps[S.lnavIdx], me);
+            if (Math.abs(g.xtk) < 3 && g.along > -1 && g.remain > 0) { S.lnavFrom = wps[S.lnavIdx - 1]; S.lnavDirect = false; how = 'on the leg from #' + S.lnavIdx; }
+        }
         S.lnav = true; S.loc = 'off';
-        log('LNAV on, waypoint #' + (S.lnavIdx + 1) + '/' + wps.length);
+        log('LNAV on, waypoint #' + (S.lnavIdx + 1) + '/' + wps.length + ', ' + how);
         return true;
     }
 
@@ -659,8 +777,34 @@
         S.tgt[field] = n;
         S.set[field] = true;
     }
+    // speed of sound (kts) at an altitude (ISA), and the present ratio TAS/IAS
+    function soundKts(altFtV) { const T = Math.max(216.65, 288.15 - 0.0019812 * (altFtV || 0)); return 661.47 * Math.sqrt(T / 288.15); }
+    function convertSpeed(v, toMach) {
+        const a = av(), alt = altFt() || 0;
+        const kias = Number(a.kias), ktas = Number(a.ktas);
+        const ratio = kias > 50 && ktas > 50 ? ktas / kias : 1 + alt / 1000 * 0.02;   // TAS per IAS right now
+        return toMach ? Math.round(v * ratio / soundKts(alt) * 100) / 100 : Math.round(v * soundKts(alt) / ratio);
+    }
+    function checkSpeedMode(A) {
+        const m = A.speedMode || 'knots';
+        if (S.speedMode === undefined) { S.speedMode = m; return; }
+        if (m === S.speedMode) return;
+        const toMach = m === 'mach', had = S.tgt.speed;
+        S.speedMode = m;
+        if (had === null) return;
+        const gv = Number(A.values.speed);
+        // GeoFS converted the value itself? keep that, otherwise convert ours (0.85 kts / mach 280 never happen)
+        const plausible = isFinite(gv) && (toMach ? gv > 0.05 && gv < 5 : gv >= 30);
+        const v = plausible && gv !== had ? gv : convertSpeed(had, toMach);
+        S.tgt.speed = norm('speed', v);
+        A.values.speed = S.tgt.speed;
+        if (typeof A.values.IAS === 'number' && !toMach) A.values.IAS = S.tgt.speed;
+        log('speed mode ' + (toMach ? 'mach' : 'knots') + ':', had, '->', S.tgt.speed);
+        writeDisplays();
+    }
     function restoreValues() {
         const A = ap(); if (!A || !A.values) return;
+        checkSpeedMode(A);
         Object.keys(FIELDS).forEach(f => {
             const t = S.tgt[f];
             if (t === null) return;
@@ -813,6 +957,66 @@
     let origSetMode = null, origTurnOn = null, origTurnOff = null, origUpdate = null;
     const MY = {};
 
+    // ---- vertical intent: you decide climb/descent with V/S; ALT is only the level-off altitude
+    //  V/S 0                       -> hold the altitude you were at when V/S became 0 (changing ALT alone does nothing)
+    //  V/S towards ALT             -> fly that V/S, level off at ALT, then V/S goes to 0 by itself (like a real AP)
+    //  V/S away from ALT           -> just fly that V/S (no sign flipping)
+    function haglFt() { const h = Number(av().haglFeet); return isFinite(h) ? h : (altFt() || 0); }
+    // smoother V/S changes high up: below VS_SMOOTH_BELOW_AGL as before (take-off / approach), above it gentle
+    function vsSlewHere(lowSlew) {
+        const h = haglFt(), lo = CFG.VS_SMOOTH_FROM_AGL, hi = CFG.VS_SMOOTH_FULL_AGL;
+        if (!(lowSlew > 0)) lowSlew = 1e9;
+        if (h <= lo) return lowSlew;
+        const f = clamp((h - lo) / Math.max(1, hi - lo), 0, 1);
+        return lowSlew * (1 - f) + CFG.VS_SMOOTH_SLEW * f;
+    }
+    function verticalIntent(A) {
+        const cur = altFt() || 0, now = performance.now();
+        const vsUser = Number(S.tgt.verticalSpeed) || 0, alt = S.tgt.altitude;
+        if (S.vsHoldAlt === undefined || S.vsHoldAlt === null) S.vsHoldAlt = cur;
+        if (Math.abs(vsUser) < 50 && !(Math.abs(S.vsPrevUser || 0) < 50)) S.vsHoldAlt = cur;   // V/S just set to 0: hold here
+        S.vsPrevUser = vsUser;
+        // smoothed V/S (only high up; low down it follows at once)
+        const dt = S.viT ? clamp((now - S.viT) / 1000, 0, 0.25) : 0;
+        S.viT = now;
+        if (S.vsSm === undefined || S.vsSm === null) S.vsSm = Number(av().verticalSpeed) || 0;
+        const rate = vsSlewHere(0);
+        S.vsSm = rate > 1e8 ? vsUser : S.vsSm + clamp(vsUser - S.vsSm, -rate * dt, rate * dt);
+        if (Math.abs(vsUser) < 50) {
+            const d = S.vsHoldAlt - cur;
+            return { mode: 'hold', alt: S.vsHoldAlt, vs: Math.sign(d || 1) * CFG.ALT_HOLD_VS };
+        }
+        const diff = alt - cur;
+        if (Math.sign(vsUser) === Math.sign(diff) && Math.abs(diff) > 20) {
+            S.viToward = true;
+            return { mode: 'toward', alt, vs: S.vsSm };
+        }
+        // reached / passed the selected altitude while flying towards it -> level off there, V/S back to 0
+        if (S.viToward && (Math.abs(diff) <= 20 || Math.sign(vsUser) !== Math.sign(diff))) {
+            S.viToward = false;
+            S.tgt.verticalSpeed = 0; S.vsPrevUser = 0; S.vsHoldAlt = alt; S.vsSm = 0;
+            A.values.verticalSpeed = 0; try { writeDisplays(); } catch (e) {}
+            log('ALT', alt, 'reached: V/S 0, holding it');
+            return { mode: 'hold', alt, vs: Math.sign(diff || 1) * CFG.ALT_HOLD_VS };
+        }
+        return { mode: 'away', alt: cur + Math.sign(vsUser) * 20000, vs: S.vsSm };
+    }
+
+    // a setter call is the flight plan applying a waypoint's values when it comes right after the active waypoint
+    // changed (GeoFS's own or our NAV sequencing) and you did not just touch the AP panel
+    function fpActivationCall() {
+        if (!CFG.FP_VALUES_ARE_NOTES) return false;
+        const now = performance.now();
+        if (now - (S.userPanelT || -1e9) < 1500) return false;                 // you are using the AP panel
+        let changed = false;
+        try { if (S.fpSelLast !== undefined) { const sel = fpSelectedIndex(fpWaypoints()); changed = (sel ? sel.ref : null) !== S.fpSelLast; } } catch (e) {}
+        return changed || (S.fpSelSeen && now - (S.fpSelT || -1e9) < 1500) || now - (S.lnavSeqT || -1e9) < 1500;
+    }
+    if (typeof document.addEventListener === 'function') ['pointerdown', 'mousedown', 'wheel', 'keydown', 'input', 'change'].forEach(ev =>
+        document.addEventListener(ev, e => {
+            try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-bar')) S.userPanelT = performance.now(); } catch (x) {}
+        }, true));
+
     function hookAutopilot() {
         const A = ap();
         if (!A || S.hooked || typeof A.turnOn !== 'function' || !A.values) return;
@@ -824,6 +1028,11 @@
             const o = A[FIELDS[f]];
             if (typeof o !== 'function') return;
             A[FIELDS[f]] = function (v) {
+                // flight-plan waypoint values (ALT / SPD / V/S) are notes only: ignored when a waypoint becomes active
+                if (f !== 'course' && !S.inTurnOn && fpActivationCall()) {
+                    log('flight plan', f, v, 'ignored (waypoint values are notes only)');
+                    return;
+                }
                 const r = o.apply(this, arguments);
                 if (!S.inTurnOn) record(f, (v !== undefined && v !== null && v !== '' && isFinite(Number(v))) ? v : (this.values ? this.values[f] : null));
                 return r;
@@ -866,7 +1075,7 @@
             S.apThrottle = false; S.apThr = null; S.lastFrame = 0; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
             if (concordeMode()) { try { primePIDs(this); } catch (e) { console.warn('[AP+] prime PIDs', e); } }
             log(concordeMode() ? 'Concorde mode' : 'classic mode (GeoFS pitch logic)');
-            S.apVals = null; S.sm = null; S.cem = { n: 0 }; S.engageT = performance.now(); S.userElev = {}; S.engageFrames = 0; S.engageF = null; S.op = null;
+            S.apVals = null; S.sm = null; S.vsHoldAlt = altFt(); S.vsPrevUser = undefined; S.vsSm = null; S.viToward = false; S.cem = { n: 0 }; S.engageT = performance.now(); S.userElev = {}; S.engageFrames = 0; S.engageF = null; S.op = null;
             writeDisplays();
             log('AP engaged with', Object.assign({}, S.tgt));
             return r;
@@ -897,40 +1106,37 @@
                 // selected altitude itself is untouched; too low -> hold the present altitude, never climb
                 this.values.altitude = S.gsVs > -50 ? Math.round(cur) : cur - 5000;
             }
-            // V/S = rate only; it always points towards the selected altitude (GeoFS itself never flips the sign back)
+            // V/S decides IF the aircraft climbs or descends, ALT only where it levels off (see verticalIntent)
             let savedVs;
             const gsActive = S.gs === 'captured' && S.gsVs !== null;
             if (gsActive) { S.vsCmd = S.gsVs; S.lastVsT = performance.now(); }   // hand back smoothly after GS
-            if (this.on && !gsActive && S.tgt.altitude !== null && !concordeMode()) {
-                // classic mode: GeoFS flies the V/S exactly as set, also when that points AWAY from the selected altitude
-                // (seen: +1500 fpm while 3000 ft above the target). Only the sign is corrected; GeoFS still captures itself.
-                const diff = S.tgt.altitude - (altFt() || 0);
-                const vsv = Number(this.values.verticalSpeed);
-                if (Math.abs(diff) > 100 && isFinite(vsv) && vsv !== 0 && Math.sign(vsv) !== Math.sign(diff)) {
-                    savedVs = this.values.verticalSpeed; this.values.verticalSpeed = -vsv;
-                }
+            const VI = this.on && !gsActive && S.tgt.altitude !== null ? verticalIntent(this) : null;
+            if (VI && !concordeMode()) {
+                // classic mode: GeoFS gets an altitude/V/S pair that makes it do exactly what the intent says
+                savedAlt = this.values.altitude; savedVs = this.values.verticalSpeed;
+                this.values.altitude = VI.alt;
+                this.values.verticalSpeed = VI.vs;
             }
             if (this.on && !gsActive && S.tgt.altitude !== null && concordeMode()) {
                 const cur = altFt();
                 if (cur !== null) {
-                    const diff = S.tgt.altitude - cur;
-                    const d = this.definition || {};
-                    let mag = Math.abs(Number(this.values.verticalSpeed));
-                    if (!isFinite(mag) || mag < 100) mag = Math.abs(diff >= 0 ? (d.baseClimbrate || 700) : (d.baseDescentrate || 1000));
+                    const diff = VI ? VI.alt - cur : S.tgt.altitude - cur;
+                    const mag = VI ? Math.abs(VI.vs) : Math.abs(Number(this.values.verticalSpeed)) || 700;
                     {
                     // smooth capture: never more V/S than can be removed at ALT_CAPTURE_DECEL before reaching the altitude
                     const profile = Math.sqrt(120 * CFG.ALT_CAPTURE_DECEL * Math.abs(diff));
-                    const want = Math.sign(diff) * Math.min(mag, profile, CFG.ALT_HOLD_GAIN * Math.abs(diff));   // linear in the last ~100 ft: no chatter at the altitude
+                    let want = Math.sign(diff) * Math.min(mag, profile, CFG.ALT_HOLD_GAIN * Math.abs(diff));   // linear in the last ~100 ft: no chatter at the altitude
+                    if (VI && VI.mode === 'away') want = VI.vs;                // climbing/descending away from ALT: just the V/S
                     const now = performance.now();
                     const dts = S.lastVsT ? clamp((now - S.lastVsT) / 1000, 0, 0.25) : 0;
                     S.lastVsT = now;
                     if (S.vsCmd === null || dts === 0) {
                         // start from the present V/S, but never from one that points away from the altitude or exceeds the selected V/S
                         let v0 = Number(av().verticalSpeed) || 0;
-                        if (Math.sign(v0) !== Math.sign(diff) && Math.abs(diff) > 200) v0 = 0;
+                        if (!(VI && VI.mode === 'away') && Math.sign(v0) !== Math.sign(diff) && Math.abs(diff) > 200) v0 = 0;
                         S.vsCmd = clamp(v0, -Math.max(mag, 1000), Math.max(mag, 1000));
                     }
-                    const slew = Math.sign(S.vsCmd) !== Math.sign(want) && Math.abs(S.vsCmd) > 300 ? CFG.VS_SLEW * 3 : CFG.VS_SLEW;
+                    const slew = Math.sign(S.vsCmd) !== Math.sign(want) && Math.abs(S.vsCmd) > 300 ? CFG.VS_SLEW * 3 : vsSlewHere(CFG.VS_SLEW);
                     S.vsCmd += clamp(want - S.vsCmd, -slew * dts, slew * dts);
                     savedVs = this.values.verticalSpeed;
                     this.values.verticalSpeed = S.vsCmd;
@@ -1066,7 +1272,7 @@
             }
         } catch (e) {}
     }
-    (function loop() { pitchMonitor(); try { maneuverCheck(); } catch (e) {} requestAnimationFrame(loop); })();
+    (function loop() { pitchMonitor(); try { maneuverCheck(); } catch (e) {} try { syncIndicator(); } catch (e) { if (!S.syncErr) { S.syncErr = String(e); console.warn('[AP+] sync indicator', e); } } requestAnimationFrame(loop); })();
 
     function setElev(c, cmd, x) {
         cmd.pitch = x; c.pitch = x;
@@ -1208,6 +1414,217 @@
         });
     }
 
+    // ---- AP sync indicator ------------------------------------------------------------------------------
+    function leverAvg(c) {
+        const ks = ['throttle1', 'throttle2', 'throttle3', 'throttle4'].filter(k => typeof c[k] === 'number');
+        if (ks.length) return ks.reduce((a, k) => a + c[k], 0) / ks.length;
+        const lr = ['throttleLeft', 'throttleRight'].filter(k => typeof c[k] === 'number');
+        if (lr.length) return lr.reduce((a, k) => a + c[k], 0) / lr.length;
+        return Number(c.throttle) || 0;
+    }
+    // The user's real stick / throttle from the gamepad, processed exactly like GeoFS does (controls.updateJoystick +
+    // controls.update). GeoFS skips all axis setters while the AP is on, so controls.* cannot be used for this.
+    // Verified live (27 Nov 2026): AP off = identical to controls.* ; AP on = follows the hardware.
+    // pitch in rawPitch units (no trim), throttle in controls units (negative = reverse), null if not bound.
+    function readUserInput(opts) {
+        opts = opts || {};
+        const J = window.controls && controls.joystick, P = geofs.preferences && geofs.preferences.joystick;
+        if (!J || !J.axes || !P || !P.axis || controls.mode !== 'joystick') return null;
+        const pads = Array.from(navigator.getGamepads ? navigator.getGamepads() : []).slice(0, 5).filter(Boolean);
+        const SET = controls.axisSetters || {};
+        const read = gid => {
+            const a = J.axes[gid]; if (!a) return null;
+            const pad = (opts.snapshot && J.sticks && J.sticks[a.stick]) || pads[a.stick] || (J.sticks && J.sticks[a.stick]);
+            if (!pad || !pad.axes) return null;
+            let v = pad.axes[a.id]; if (typeof v !== 'number' || isNaN(v)) return null;
+            const st = SET[P.axis[gid]] || {};
+            v = Math.max(st.min || -1, Math.min(st.max || 1, v));
+            const cal = (P.calibration && P.calibration[gid]) || { center: 0, multiplier: 1 };
+            v = (v - (cal.center || 0)) * (cal.multiplier === undefined ? 1 : cal.multiplier);
+            if (P.multiplier && P.multiplier[gid]) v = -v;
+            return v;
+        };
+        const last = {};
+        for (const gid in J.axes) {
+            const fn = P.axis[gid];
+            if (fn && fn !== 'none') { const v = read(gid); if (v !== null) last[fn] = v; }
+        }
+        let pitch = null;
+        if (last.pitch !== undefined) {
+            let r = last.pitch * (P.sensitivity || 1) * ((controls.multiplier && controls.multiplier.pitch) || 1);
+            const ex = controls.keyboard && controls.keyboard.override ? controls.keyboard.exponential : controls.exponential;
+            r = r * Math.pow(Math.abs(r), Number(ex) || 0);
+            r = clamp(r, -1, 1);
+            pitch = opts.noTrim ? r : r + (controls.elevatorTrim || 0);
+        }
+        const lev = k => last[k] !== undefined ? (last[k] + 1) / 2 : null;
+        const all = lev('throttle'), Lt = lev('throttleLeft'), Rt = lev('throttleRight');
+        const levers = [];
+        const left = Lt !== null ? Lt : all, right = Rt !== null ? Rt : all;
+        if (left !== null) levers.push(left);
+        if (right !== null && (Lt !== null || Rt !== null)) levers.push(right);
+        for (let i = 1; i <= 4; i++) { const v = lev('throttle' + i); if (v !== null) levers.push(v); }
+        let hasRev = false;
+        try { hasRev = !!geofs.aircraft.instance.definition.reverse; } catch (e) {}
+        const lr = controls.lowerThrottleReverse || 0;
+        const toCtl = t => {
+            let rev = 0;
+            if (hasRev && lr > 0 && !opts.noReverse) {
+                const r = 0.01 * lr;
+                if (t > r) t = (t - r) / (1 - r); else { rev = (r - t) / r; t = 0; }
+            }
+            return clamp(t - rev, hasRev ? -1 : 0, 1);
+        };
+        const out = levers.map(toCtl);
+        const throttle = out.length ? out.reduce((a, b) => a + b, 0) / out.length : null;
+        if (pitch === null && throttle === null) return null;
+        return { pitch, throttle, levers: out };
+    }
+    function captureUserInput(c) {
+        const p = Number(c.pitch) || 0, t = leverAvg(c), A = ap(), ap_ = S.applied;
+        const u = S.userIn || { pitch: p, thr: t };
+        // restore() can run several times per frame (nested GeoFS control updates): values that are exactly what we
+        // wrote ourselves are the AP's, not yours, so they are ignored
+        const ownP = A && A.on && ap_ && Math.abs(p - ap_.pitch) < 1e-9;
+        const ownT = A && A.on && ap_ && Math.abs(t - ap_.thr) < 1e-9;
+        S.userIn = { pitch: ownP ? u.pitch : p, thr: ownT ? u.thr : t, t: performance.now() };
+    }
+    let SYNC = null;
+    function buildSync() {
+        const css = document.createElement('style');
+        css.textContent = `
+        #applus-sync { position: fixed; z-index: 10000; display: none; gap: 34px; pointer-events: none; font-family: Arial, sans-serif; }
+        #applus-sync .sb { position: relative; width: 26px; display: flex; flex-direction: column; align-items: center; }
+        #applus-sync .bar { position: relative; width: 26px; height: 128px; box-sizing: border-box; border: 2px solid rgba(255,255,255,.85);
+            border-radius: 9px; background: rgba(0,0,0,.5); overflow: visible; }
+        #applus-sync .bar.ok { background: rgba(28,112,60,.7); border-color: #fff; }
+        #applus-sync .fill { position: absolute; left: 0; right: 0; background: rgba(255,90,100,.62); border-radius: 2px; opacity: .7; }
+        #applus-sync .ap { position: absolute; left: -7px; right: -7px; height: 4px; margin-top: -2px; background: rgba(255,255,255,.7); border-radius: 2px;
+            box-shadow: 0 0 2px rgba(0,0,0,.6); }
+        #applus-sync .ar { position: absolute; width: 0; height: 0; margin-top: -9px; border-top: 9px solid transparent; border-bottom: 9px solid transparent;
+            filter: drop-shadow(0 0 4px rgba(255,40,40,.95)); }
+        #applus-sync .ar.l { left: -20px; border-left: 14px solid #ff3b30; }
+        #applus-sync .ar.r { right: -20px; border-right: 14px solid #ff3b30; }
+        #applus-sync .bar.ok .fill, #applus-sync .bar.ok .ar { display: none; }
+        #applus-sync .lb { margin-top: 6px; font: bold 11px/12px Arial, sans-serif; letter-spacing: .8px; color: #d8dde3; text-shadow: 0 0 3px #000; }`;
+        document.head.appendChild(css);
+        const root = document.createElement('div');
+        root.id = 'applus-sync';
+        const mk = name => {
+            const sb = document.createElement('div'); sb.className = 'sb';
+            sb.innerHTML = '<div class="bar"><div class="fill"></div><div class="ar l"></div><div class="ar r"></div><div class="ap"></div></div><div class="lb">' + name + '</div>';
+            root.appendChild(sb);
+            return { bar: sb.querySelector('.bar'), fill: sb.querySelector('.fill'), ap: sb.querySelector('.ap'), l: sb.querySelector('.ar.l'), r: sb.querySelector('.ar.r') };
+        };
+        const elev = mk('ELEV'), thr = mk('THR');
+        (document.body || document.documentElement).appendChild(root);
+        SYNC = { root, elev, thr, anchor: null, anchorT: 0 };
+    }
+    // GeoFS's state indicators (BRAKES / GEAR / FLAPS pads: div.geofs-textOverlay.control-pad-dyn-label.geofs-visible)
+    // and the radio button next to them: the sync bars go in the gap between the two
+    function visRect(e) {
+        if (!e || !e.getBoundingClientRect) return null;
+        const r = e.getBoundingClientRect();
+        if (!r.width || !r.height) return null;
+        const cs = getComputedStyle(e);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return null;
+        return r;
+    }
+    function uiVisible(el) {
+        if (!el || !el.getBoundingClientRect) return false;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height || r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) return false;
+        for (let e = el; e && e !== document.body && e.nodeType === 1; e = e.parentElement) {
+            const cs = getComputedStyle(e);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05) return false;
+        }
+        return true;
+    }
+    function findSyncAnchor() {
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const pads = [];
+        document.querySelectorAll('.control-pad-dyn-label.geofs-visible').forEach(e => {
+            const r = visRect(e);
+            if (r && r.width < 260 && r.height < 160 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) pads.push(r);
+        });
+        if (!pads.length) return null;
+        // the column/row the indicators live in, plus every other GeoFS pad in it (OPTION, ACCES, ...)
+        let L = Math.min(...pads.map(r => r.left)), R = Math.max(...pads.map(r => r.right));
+        let T = Math.min(...pads.map(r => r.top)), B = Math.max(...pads.map(r => r.bottom));
+        const cx = (L + R) / 2;
+        document.querySelectorAll('[class*="control-pad"]').forEach(e => {
+            const r = visRect(e); if (!r || r.width > 260 || r.height > 160) return;
+            const mid = (r.left + r.right) / 2;
+            if (Math.abs(mid - cx) < Math.max(40, (R - L) / 2) && r.bottom <= T + 2 && r.top > vh * 0.25) {   // same column, above
+                if (!/radio/i.test(String(e.className) + ' ' + (e.textContent || ''))) T = Math.min(T, r.top);
+            }
+        });
+        let radio = null;
+        document.querySelectorAll('[class*="radio" i], [title*="radio" i], [data-tooltip*="radio" i], button, [class*="control-pad"]').forEach(e => {
+            const txt = (String(e.className) + ' ' + (e.title || '') + ' ' + (e.getAttribute && (e.getAttribute('data-tooltip') || '')) + ' ' +
+                         (e.children.length < 8 ? (e.textContent || '').replace(/\s+/g, '') : '')).toLowerCase();
+            if (!/radio/.test(txt)) return;
+            const r = visRect(e); if (!r || r.width > 300 || r.height > 300) return;
+            if (r.bottom <= T && (!radio || r.bottom > radio.bottom)) radio = r;           // the one directly above the column
+        });
+        const vertical = (B - T) > (R - L) * 1.5;
+        return { L, R, T, B, cx, radio, vertical };
+    }
+    function syncIndicator() {
+        if (!CFG.SYNC_INDICATOR || typeof document.createElement !== 'function' || !document.body) return;
+        const A = ap();
+        if (!SYNC) buildSync();
+        // hidden together with the GeoFS UI (H key): only shown while the autopilot panel itself is visible
+        const show = !!(A && A.on && S.apCmd) && uiVisible(document.querySelector('.geofs-autopilot-bar'));
+        SYNC.root.style.display = show ? 'flex' : 'none';
+        if (!show) return;
+        const now = performance.now();
+        if (!SYNC.anchor || now - SYNC.anchorT > 1000) {
+            SYNC.anchor = findSyncAnchor(); SYNC.anchorT = now;
+            if (SYNC.anchor && !SYNC.logged) { SYNC.logged = true; log('sync indicator: indicators found' + (SYNC.anchor.radio ? ', radio button found' : ', no radio button found (placed above the indicators)')); }
+        }
+        const a = SYNC.anchor;
+        const sc = CFG.SYNC_SCALE || 1;
+        SYNC.root.style.transformOrigin = 'top left'; SYNC.root.style.transform = 'scale(' + sc + ')';
+        const w = (SYNC.root.offsetWidth || 86) * sc, h = (SYNC.root.offsetHeight || 146) * sc, pad = 22 * sc;   // pad: arrows stick out
+        if (a) {
+            // in the column of GeoFS pads: centred between the RADIO button and the top pad (OPTION ...)
+            const left = a.cx - w / 2;
+            const gapTop = a.radio ? a.radio.bottom : Math.max(4, a.T - h - 40);
+            const top = gapTop + Math.max(0, (a.T - gapTop - h) / 2);
+            SYNC.root.style.left = Math.round(clamp(left, pad, window.innerWidth - w - pad)) + 'px';
+            SYNC.root.style.top = Math.round(clamp(top, 4, window.innerHeight - h - 4)) + 'px';
+        } else { SYNC.root.style.left = '20px'; SYNC.root.style.top = Math.round(window.innerHeight - h - 70) + 'px'; }
+        S.syncDebug = { anchor: a, left: SYNC.root.style.left, top: SYNC.root.style.top, w, h };
+        // elevator compared without trim on both sides: the AP writes rawPitch, your stick also sets rawPitch
+        const apE = typeof S.apCmd.rawPitch === 'number' ? S.apCmd.rawPitch : (typeof S.apCmd.pitch === 'number' ? S.apCmd.pitch : null);
+        const apT = typeof S.apThr === 'number' ? S.apThr : (typeof S.apCmd.throttle === 'number' ? S.apCmd.throttle : null);
+        // fraction from the bottom (0) to the top (1)
+        const fe = x => clamp(CFG.SYNC_ELEV_UP_IS_PULL ? (x + 1) / 2 : (1 - x) / 2, 0, 1);
+        const ft = x => clamp(x, 0, 1);
+        const draw = (B, ap, user, frac, margin) => {
+            if (ap === null) { B.bar.parentElement.style.display = 'none'; return; }
+            B.bar.parentElement.style.display = '';
+            const a = frac(ap), u = frac(user);
+            const ok = Math.abs(ap - user) <= margin;
+            B.bar.classList.toggle('ok', ok);
+            B.ap.style.top = ((1 - a) * 100) + '%';
+            const lo = Math.min(a, u), hi = Math.max(a, u);
+            B.fill.style.top = ((1 - hi) * 100) + '%'; B.fill.style.height = ((hi - lo) * 100) + '%';
+            B.l.style.top = B.r.style.top = ((1 - u) * 100) + '%';
+        };
+        let ui = null;
+        try { ui = readUserInput({ snapshot: true, noTrim: true }); } catch (e) {}
+        const fb = S.userIn || {};
+        const uP = ui && ui.pitch !== null ? ui.pitch : (typeof fb.pitch === 'number' ? fb.pitch : null);   // keyboard: fallback
+        const uT = ui && ui.throttle !== null ? ui.throttle : (typeof fb.thr === 'number' ? fb.thr : null);
+        S.syncUser = { pitch: uP, thr: uT, fromGamepad: !!ui };
+        if (uP !== null) draw(SYNC.elev, apE, uP, fe, CFG.SYNC_MARGIN * 2);   // elevator range is -1..1
+        else SYNC.elev.bar.parentElement.style.display = 'none';
+        if (uT !== null) draw(SYNC.thr, apT, uT, ft, CFG.SYNC_MARGIN);
+        else SYNC.thr.bar.parentElement.style.display = 'none';
+    }
+
     // see-saw detector on one output (elevator 'p' or aileron 'r')
     function guardAxis(L, axis, a, now) {
         const factor = axis === 'p' ? (L.E || 1) * (L.Pv || 1) / (CFG.SENS_PITCH || 1) : CFG.SENS_ROLL;
@@ -1282,11 +1699,13 @@
         if (!c || c.__applusHooked) return;
         const restore = () => {
             const A = ap();
+            captureUserInput(c);     // your joystick / levers as they are, before the AP override (for the sync indicator)
             if (!CFG.JOYSTICK_OVERRIDE || !A || !A.on || !S.apCmd) return;
             for (const k in S.apCmd) c[k] = S.apCmd[k];
             // the AP writes rawPitch only on some aircraft; the elevator itself follows rawPitch
             if (typeof S.apCmd.rawPitch === 'number' && typeof S.apCmd.pitch !== 'number' && typeof c.pitch === 'number') c.pitch = S.apCmd.rawPitch;
             spreadThrottle(c);
+            S.applied = { pitch: Number(c.pitch) || 0, thr: leverAvg(c) };
         };
         let any = false;
         ['update', 'updateJoystick', 'applyJoystick'].forEach(fn => {
@@ -1335,7 +1754,7 @@
         try {   // remember when the selected flight-plan waypoint last changed
             const sel = fpSelectedIndex(fpWaypoints());
             const ref = sel ? sel.ref : null;
-            if (ref !== S.fpSelLast) { S.fpSelLast = ref; S.fpSelT = performance.now(); }
+            if (ref !== S.fpSelLast) { S.fpSelSeen = S.fpSelLast !== undefined; S.fpSelLast = ref; S.fpSelT = performance.now(); }
         } catch (e) {}
         if (A.on && S.lnav) lnavStep();
 
@@ -1350,5 +1769,5 @@
         try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-HDG')) S.userHdgT = performance.now(); } catch (x) {}
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
-    log('loaded v1.7.0');
+    log('loaded v1.8.1');
 })();
