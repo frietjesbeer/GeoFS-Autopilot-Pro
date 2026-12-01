@@ -43,7 +43,7 @@ Autopilot on with both the Localizer and Glideslope armed, which means they will
 
 # Current support
 
-The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight.
+The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight. I have recently tested every relevant vanilla aircraft on it's behavior with the autopilot, and every aircraft now has it's own autopilot profile, which makes the handling a lot better.
 
 # How do the Localizer and Glideslope work?
 
