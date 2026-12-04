@@ -7,6 +7,8 @@ An upgraded version of the default Autopilot panel in GeoFS. It adds a localizer
 
 The panel is also visible when not turned on, which means you can set everything before engaging Autopilot.
 
+### I am currently testing step climbs, you can also choose to just not use them (because they're still in beta), just don't press the step button.
+
 See these images for reference:
 
 <img width="819" height="61" alt="Screenshot 2026-11-20 at 01 22 58" src="https://github.com/user-attachments/assets/fd52d577-eda2-4a2b-98af-f7c24aa0dd1b" />
