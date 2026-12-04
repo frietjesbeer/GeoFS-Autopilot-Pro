@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
 // @namespace    https://github.com/bpleeman
-// @version      1.8.1
+// @version      1.8.3
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 // Changelog
+// v1.8.3: STEP reads the waypoint's ALT from the flight plan itself when NAV makes it active (GeoFS never sends it)
+// v1.8.2: STEP pad - optional step climbs from the flight-plan ALT (climbs only, +1000 fpm); off = values stay notes
 // v1.8.1: fix LOC switching back to the selected heading every few seconds (selected heading only used once and only if it converges; re-align at most once a minute; steadier cross-track rate)
 // v1.8.0: LOC in a turn keeps turning to the selected heading and holds it until turn-in; flight-plan ALT/SPD/V/S are notes only
 // v1.7.9: NAV direct-to stays a true direct until the aircraft points at the waypoint; leg join damped (no S-curves)
@@ -44,6 +46,7 @@
         GS_SLEW_FPM_S: 400,        // max change of the V/S command per second
         GS_VS_MIN: -2500,
         GS_VS_MAX: 0,              // never climb on the glideslope: too low = hold altitude until the path comes down
+        STEP_CLIMB_VS: 1000,       // STEP pad on: climb to a higher flight-plan ALT at this V/S (descents stay yours)
         FP_VALUES_ARE_NOTES: true, // ALT / SPD / V/S entered in the GeoFS flight plan are not applied to the AP
         DISARM_ON_DISCONNECT_NM: 5,// AP disconnect closer than this to the ILS -> LOC/GS switch off
         DEFAULT_SLOPE_DEG: 3,
@@ -162,7 +165,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.8.1';
+    S.version = '1.8.3';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -331,8 +334,8 @@
 
     // ------------------------------------------------------------ UI: LOC / GS pads next to the panel
     // LOC / GS are clones of the native AUTOPILOT pad, so they get exactly the same pill shape and colours
-    const WANT = { loc: 'transp-pad', gs: 'transp-pad' };
-    function makePad(native, key, text) {
+    const WANT = { loc: 'transp-pad', gs: 'transp-pad', step: 'transp-pad' };
+        function makePad(native, key, text) {
         const p = native.cloneNode(true);             // markup + classes only, no GeoFS event handlers
         const cs = getComputedStyle(native);
         ['id', 'for', 'title', 'data-tooltip-classname', 'data-upgraded', 'tabindex'].forEach(a => p.removeAttribute(a));
@@ -371,9 +374,11 @@
         wrap.id = 'geofs-applus-pads';
         wrap.appendChild(makePad(native, 'loc', 'LOC'));
         wrap.appendChild(makePad(native, 'gs', 'GS'));
+        wrap.appendChild(makePad(native, 'step', 'STEP'));
         bar.appendChild(wrap);
         wrap.querySelector('[data-applus="loc"]').addEventListener('click', e => { e.stopPropagation(); toggleLOC(); });
         wrap.querySelector('[data-applus="gs"]').addEventListener('click', e => { e.stopPropagation(); toggleGS(); });
+        wrap.querySelector('[data-applus="step"]').addEventListener('click', e => { e.stopPropagation(); S.step = !S.step; S.stepDone = null; log('STEP climbs', S.step ? 'on' : 'off'); });
         ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'dblclick', 'mouseover', 'mouseout', 'pointerover', 'pointerout'].forEach(ev => wrap.addEventListener(ev, e => e.stopPropagation()));
         log('LOC / GS pads added');
     }
@@ -398,7 +403,7 @@
         wrap.style.left = left + 'px';
         wrap.style.top = top + 'px';
     }
-    const TIPS = { loc: '', gs: '' };
+    const TIPS = { loc: '', gs: '', step: '' };
     function setBtn(which, state, text, tip) {
         const b = document.querySelector(`.geofs-applus-pad[data-applus="${which}"]`);
         if (!b) return;
@@ -659,6 +664,8 @@
                 if (i < 0 && isFinite(sel.lat)) i = wps.findIndex(w => Math.abs(w.lat - sel.lat) < 1e-6 && Math.abs(w.lon - sel.lon) < 1e-6);
                 if (i >= 0) return { i, ref: sel };
             }
+            const si = wps.findIndex(w => w && w.selected === true);
+            if (si >= 0) return { i: si, ref: 'sel:' + si + ':' + wps[si].lat + ':' + wps[si].lon };
             for (const k of ['trackedWaypointIndex', 'activeWaypointIndex', 'currentWaypointIndex']) {
                 if (Number.isInteger(fp[k]) && fp[k] >= 0 && fp[k] < wps.length) return { i: fp[k], ref: k + ':' + fp[k] };
             }
@@ -682,6 +689,7 @@
         }
         if (S.lnavIdx >= wps.length) { S.lnav = false; log('NAV: end of flight plan'); return; }
         const wp = wps[S.lnavIdx], d = distNm(me, wp), brg = bearingDeg(me, wp);
+        stepClimbFor(wp, S.lnavIdx);
         // the leg: from the previous waypoint, or from where you were when you went direct to this waypoint
         if (!S.lnavFrom || S.lnavFromIdx !== S.lnavIdx) {
             const fromPrev = S.lnavIdx > 0 && S.lnavFromIdx === S.lnavIdx - 1;
@@ -1002,6 +1010,24 @@
         return { mode: 'away', alt: cur + Math.sign(vsUser) * 20000, vs: S.vsSm };
     }
 
+    // STEP: GeoFS does not apply waypoint values itself while our NAV flies, so the waypoint's own ALT is read
+    // (geofs.flightPlan.waypointArray[i].alt, a string like "23000", "" when empty) when it becomes the active one
+    function stepClimbFor(wp, idx) {
+        if (!S.step || !wp) return;
+        const key = idx + '|' + wp.lat + '|' + wp.lon;
+        if (S.stepDone === key) return;
+        S.stepDone = key;
+        const alt = parseFloat(String(wp.alt === undefined || wp.alt === null ? '' : wp.alt).replace(/[^0-9.\-]/g, ''));
+        if (!isFinite(alt) || alt <= 0) return;
+        const A = ap(); if (!A || !A.values) return;
+        const curT = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
+        if (alt > curT + 50 && alt > (altFt() || 0) + 100) {
+            S.tgt.altitude = norm('altitude', alt); A.values.altitude = S.tgt.altitude;
+            S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS; A.values.verticalSpeed = CFG.STEP_CLIMB_VS;
+            writeDisplays();
+            log('STEP climb to', S.tgt.altitude, 'ft at +' + CFG.STEP_CLIMB_VS + ' fpm (waypoint #' + (idx + 1) + ')');
+        } else log('STEP: waypoint #' + (idx + 1) + ' ALT', alt, 'not higher - ignored (no step descents)');
+    }
     // a setter call is the flight plan applying a waypoint's values when it comes right after the active waypoint
     // changed (GeoFS's own or our NAV sequencing) and you did not just touch the AP panel
     function fpActivationCall() {
@@ -1030,7 +1056,17 @@
             A[FIELDS[f]] = function (v) {
                 // flight-plan waypoint values (ALT / SPD / V/S) are notes only: ignored when a waypoint becomes active
                 if (f !== 'course' && !S.inTurnOn && fpActivationCall()) {
-                    log('flight plan', f, v, 'ignored (waypoint values are notes only)');
+                    const nv = norm(f, v);
+                    const curT = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
+                    if (S.step && f === 'altitude' && nv !== null && nv > curT + 50 && nv > (altFt() || 0) + 100) {
+                        // STEP: climb to the higher flight-plan altitude at STEP_CLIMB_VS, level off there (V/S back to 0)
+                        S.tgt.altitude = nv; this.values.altitude = nv;
+                        S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS; this.values.verticalSpeed = CFG.STEP_CLIMB_VS;
+                        writeDisplays();
+                        log('STEP climb to', nv, 'ft at +' + CFG.STEP_CLIMB_VS + ' fpm');
+                        return;
+                    }
+                    log('flight plan', f, v, 'ignored (waypoint values are notes only' + (S.step && f === 'altitude' ? ', no step descents' : '') + ')');
                     return;
                 }
                 const r = o.apply(this, arguments);
@@ -1750,6 +1786,9 @@
             else setBtn('gs', S.gs, S.gs === 'armed' ? 'ARM' : 'CAP', gsTip);
         }
 
+        setBtn('step', S.step ? 'captured' : 'off', S.step ? 'ON' : '',
+            S.step ? 'Step climbs ON: a higher flight-plan ALT is flown at +' + CFG.STEP_CLIMB_VS + ' fpm (no descents)'
+                   : 'Step climbs OFF: flight-plan ALT / SPD / V/S are notes only');
         if (!A.on) S.lastFrame = 0;
         try {   // remember when the selected flight-plan waypoint last changed
             const sel = fpSelectedIndex(fpWaypoints());
@@ -1769,5 +1808,5 @@
         try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-HDG')) S.userHdgT = performance.now(); } catch (x) {}
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
-    log('loaded v1.8.1');
+    log('loaded v1.8.3');
 })();
