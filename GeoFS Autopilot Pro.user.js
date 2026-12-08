@@ -1,13 +1,18 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
 // @namespace    https://github.com/bpleeman
-// @version      1.8.3
+// @version      1.8.8
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 // Changelog
+// v1.8.8: NAV starts turns slightly earlier (plans at 93% of the bank) - better a bit early than overshooting
+// v1.8.7: less bank at high altitude (buffet margin): HDG/NAV bank limited from FL250 down to 15° at FL350; NAV turn anticipation uses the same bank
+// v1.8.6: airliner-style turns - HDG/NAV turns at half standard rate (~14° bank at 180 kts, max 25°) with a gentle roll-in (25° once LOC is armed/captured); NAV turn anticipation uses the same bank
+// v1.8.5: bank limit (max 25° or the aircraft's max) - big heading changes no longer give steep, tight turns
+// v1.8.4: STEP locks V/S at +1000 and only climbs to higher flight-plan ALTs; flight-plan ALT/SPD never get into the AP (also on direct-to)
 // v1.8.3: STEP reads the waypoint's ALT from the flight plan itself when NAV makes it active (GeoFS never sends it)
 // v1.8.2: STEP pad - optional step climbs from the flight-plan ALT (climbs only, +1000 fpm); off = values stay notes
 // v1.8.1: fix LOC switching back to the selected heading every few seconds (selected heading only used once and only if it converges; re-align at most once a minute; steadier cross-track rate)
@@ -132,6 +137,14 @@
         OP_GUARD_RATE: 0.5,        // how fast the gains are lowered while it see-saws (per s)
         OP_GUARD_AFTER_S: 10,      // the guard is not active in the first seconds after engaging (take-over moves the yoke)
         ENGAGE_MATCH_FRAMES: 8,    // frames used to match the elevator PID to your stick
+        BANK_LIMIT: true,          // never bank more than MAX_BANK_DEG (or the aircraft's own max, if lower)
+        MAX_BANK_DEG: 25,          // limit while LOC is armed or captured (approach / intercept turns)
+        TURN_RATE_DEG_S: 1.5,      // HDG and NAV turns: half a standard-rate turn, like ATC vectors (wide and smooth)
+        TURN_BANK_HIGH_FROM_FT: 25000, // above this altitude the HDG/NAV bank is reduced (buffet margin, like real airliners)...
+        TURN_BANK_HIGH_FULL_FT: 35000, // ...down to TURN_BANK_HIGH at this altitude and above
+        TURN_BANK_HIGH: 15,
+        TURN_BANK_MIN: 10,         // ...the bank that gives that rate, but never less than this (slow) or more than MAX_BANK_DEG (fast)
+        ROLL_RATE_DEG_S: 3,        // bank builds up at most this fast when a turn starts (roll-out stays natural)
         JOYSTICK_OVERRIDE: true,
         SYNC_INDICATOR: true,      // ELEV / THR bars: put your stick and throttle on the AP's position before disconnecting
         SYNC_MARGIN: 0.02,         // matched within 2 % of the full range
@@ -165,7 +178,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.8.3';
+    S.version = '1.8.8';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -378,7 +391,7 @@
         bar.appendChild(wrap);
         wrap.querySelector('[data-applus="loc"]').addEventListener('click', e => { e.stopPropagation(); toggleLOC(); });
         wrap.querySelector('[data-applus="gs"]').addEventListener('click', e => { e.stopPropagation(); toggleGS(); });
-        wrap.querySelector('[data-applus="step"]').addEventListener('click', e => { e.stopPropagation(); S.step = !S.step; S.stepDone = null; log('STEP climbs', S.step ? 'on' : 'off'); });
+        wrap.querySelector('[data-applus="step"]').addEventListener('click', e => { e.stopPropagation(); setStep(!S.step); });
         ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'dblclick', 'mouseover', 'mouseout', 'pointerover', 'pointerout'].forEach(ev => wrap.addEventListener(ev, e => e.stopPropagation()));
         log('LOC / GS pads added');
     }
@@ -675,8 +688,13 @@
     function lnavTurnRadiusNm() {
         let maxBank = 25;
         try { const d = geofs.autopilot.definition; if (Number(d.maxBankAngle) > 0) maxBank = Number(d.maxBankAngle); } catch (e) {}
+        if (CFG.BANK_LIMIT) maxBank = Math.min(maxBank, turnBankDeg());
         const v = Math.max(60, groundSpeedKts()) * 0.514444;
-        return v * v / (9.81 * Math.tan(rad(maxBank * CFG.LNAV_BANK_FRAC))) / NM_TO_M;
+        // turn radius + the distance flown while the bank builds up (roll-in)
+        const rollIn = CFG.BANK_LIMIT ? v * (maxBank / Math.max(0.5, CFG.ROLL_RATE_DEG_S)) / 2 : 0;
+        // with the bank limit the turn is flown at exactly that bank; without it GeoFS may bank a bit less (margin)
+        const planBank = CFG.BANK_LIMIT ? maxBank * 0.93 : maxBank * CFG.LNAV_BANK_FRAC;
+        return (v * v / (9.81 * Math.tan(rad(planBank))) + rollIn) / NM_TO_M;
     }
     function lnavStep() {
         const A = ap(); const wps = fpWaypoints(), me = ownPos();
@@ -813,6 +831,7 @@
     function restoreValues() {
         const A = ap(); if (!A || !A.values) return;
         checkSpeedMode(A);
+        if (S.step && S.tgt.verticalSpeed !== CFG.STEP_CLIMB_VS) S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS;
         Object.keys(FIELDS).forEach(f => {
             const t = S.tgt[f];
             if (t === null) return;
@@ -853,6 +872,7 @@
             if (field === 'course' && S.loc === 'captured') return;
             if (field === 'course' && S.lnav) { S.lnav = false; log('NAV off: heading selected by hand'); }
             if (field === 'verticalSpeed' && S.gs === 'captured') return;
+            if (field === 'verticalSpeed' && S.step) { writeDisplays(); return; }   // STEP: V/S locked at +STEP_CLIMB_VS
             if (norm(field, fmt(field, S.tgt[field] === null ? NaN : S.tgt[field])) === n) return;
             record(field, n);
             const A = ap(); if (A && A.values) A.values[field] = n;
@@ -990,6 +1010,14 @@
         if (S.vsSm === undefined || S.vsSm === null) S.vsSm = Number(av().verticalSpeed) || 0;
         const rate = vsSlewHere(0);
         S.vsSm = rate > 1e8 ? vsUser : S.vsSm + clamp(vsUser - S.vsSm, -rate * dt, rate * dt);
+        if (S.step) {
+            const diffS = alt - cur;
+            if (diffS > 20) return { mode: 'toward', alt, vs: Math.min(S.vsSm, CFG.STEP_CLIMB_VS) };
+            if (diffS < -20 && !(S.stepHoldAlt > 0)) S.stepHoldAlt = cur;            // ALT below you: cruise where you are
+            if (diffS >= -20) S.stepHoldAlt = null;
+            const ha = S.stepHoldAlt > 0 ? S.stepHoldAlt : alt;
+            return { mode: 'hold', alt: ha, vs: Math.sign((ha - cur) || 1) * CFG.ALT_HOLD_VS };
+        }
         if (Math.abs(vsUser) < 50) {
             const d = S.vsHoldAlt - cur;
             return { mode: 'hold', alt: S.vsHoldAlt, vs: Math.sign(d || 1) * CFG.ALT_HOLD_VS };
@@ -1017,16 +1045,39 @@
         const key = idx + '|' + wp.lat + '|' + wp.lon;
         if (S.stepDone === key) return;
         S.stepDone = key;
-        const alt = parseFloat(String(wp.alt === undefined || wp.alt === null ? '' : wp.alt).replace(/[^0-9.\-]/g, ''));
-        if (!isFinite(alt) || alt <= 0) return;
+        const alt = fpNum(wp.alt);
+        if (alt === null || alt <= 0) return;
         const A = ap(); if (!A || !A.values) return;
         const curT = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
         if (alt > curT + 50 && alt > (altFt() || 0) + 100) {
             S.tgt.altitude = norm('altitude', alt); A.values.altitude = S.tgt.altitude;
-            S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS; A.values.verticalSpeed = CFG.STEP_CLIMB_VS;
             writeDisplays();
             log('STEP climb to', S.tgt.altitude, 'ft at +' + CFG.STEP_CLIMB_VS + ' fpm (waypoint #' + (idx + 1) + ')');
         } else log('STEP: waypoint #' + (idx + 1) + ' ALT', alt, 'not higher - ignored (no step descents)');
+    }
+    // a setter value that equals an ALT / SPD typed in the flight plan, without you touching the AP panel, is the
+    // flight plan (GeoFS applies them e.g. on a direct-to, and the speed repeatedly)
+    function setStep(on) {
+        const A = ap();
+        S.step = !!on; S.stepDone = null;
+        const cur = Math.round((altFt() || 0) / 10) * 10;
+        if (S.step) {
+            S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS;
+            if (S.tgt.altitude === null || S.tgt.altitude < cur - 50) S.tgt.altitude = norm('altitude', cur);   // never a descent
+        } else { S.tgt.verticalSpeed = 0; S.vsHoldAlt = altFt(); S.vsPrevUser = 0; }
+        if (A && A.values) { A.values.verticalSpeed = S.tgt.verticalSpeed; if (S.tgt.altitude !== null) A.values.altitude = S.tgt.altitude; }
+        const inp = inputFor('verticalSpeed');
+        if (inp) { inp.readOnly = S.step; inp.style.opacity = S.step ? '0.55' : ''; inp.title = S.step ? 'Locked by STEP' : ''; }
+        writeDisplays();
+        log('STEP climbs', S.step ? 'on: V/S locked at +' + CFG.STEP_CLIMB_VS + ', climbs only to a higher flight-plan ALT' : 'off: V/S free again (holding the present altitude)');
+    }
+    S.setStep = on => setStep(on);   // console: GEOFS_APPLUS.setStep(true)
+    function fpNum(x) { const n = parseFloat(String(x === undefined || x === null ? '' : x).replace(/[^0-9.\-]/g, '')); return isFinite(n) ? n : null; }
+    function fpValueMatch(f, v) {
+        const n = Number(v); if (!isFinite(n)) return false;
+        const key = f === 'altitude' ? 'alt' : f === 'speed' ? 'spd' : null;
+        if (!key) return false;
+        return fpWaypoints().some(w => { const x = fpNum(w[key]); return x !== null && x > 0 && Math.abs(x - n) < (n < 5 ? 0.005 : 0.5); });
     }
     // a setter call is the flight plan applying a waypoint's values when it comes right after the active waypoint
     // changed (GeoFS's own or our NAV sequencing) and you did not just touch the AP panel
@@ -1043,6 +1094,63 @@
             try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-bar')) S.userPanelT = performance.now(); } catch (x) {}
         }, true));
 
+    // ---- bank limit: GeoFS banks in proportion to the heading error, so a big heading change (or the stronger roll
+    // gains) can bank far past what the aircraft should. GeoFS only ever gets a heading error that keeps the bank
+    // within the limit; the limit adapts to the measured bank, so it works whatever GeoFS's own gains are.
+    function bankLimitDeg(A) {
+        const d = (A && A.definition) || {};
+        const m = Number(d.maxBankAngle) > 0 ? Number(d.maxBankAngle) : 25;
+        return Math.min(m, S.loc !== 'off' ? CFG.MAX_BANK_DEG : turnBankDeg());
+    }
+    // bank for a turn at TURN_RATE_DEG_S at the present speed: ~14° at 180 kts, ~25° at 330 kts
+    function turnBankDeg() {
+        const v = Math.max(60, groundSpeedKts()) * 0.514444;
+        const b = deg(Math.atan(v * rad(CFG.TURN_RATE_DEG_S) / 9.81));
+        let max = CFG.MAX_BANK_DEG;
+        const alt = altFt();
+        if (alt !== null && alt > CFG.TURN_BANK_HIGH_FROM_FT) {
+            const f = clamp((alt - CFG.TURN_BANK_HIGH_FROM_FT) / Math.max(1, CFG.TURN_BANK_HIGH_FULL_FT - CFG.TURN_BANK_HIGH_FROM_FT), 0, 1);
+            max = Math.min(max, CFG.MAX_BANK_DEG + (CFG.TURN_BANK_HIGH - CFG.MAX_BANK_DEG) * f);
+        }
+        return clamp(b, Math.min(CFG.TURN_BANK_MIN, max), max);
+    }
+    function bankLimitedCourse(A, target) {
+        const t = Number(target), ph = planeHeading();
+        if (!isFinite(t) || ph === null) return target;
+        const now = performance.now();
+        const dt = S.blT ? clamp((now - S.blT) / 1000, 0, 0.25) : 0; S.blT = now;
+        const lim = bankLimitDeg(A);
+        let ratio = 2; try { if (Number(A.definition.targetBankAngleRatio) > 0) ratio = Number(A.definition.targetBankAngleRatio); } catch (e) {}
+        // how much bank GeoFS really gives per degree of heading error (learnt in steady turns, per aircraft)
+        const name = acName() || '?';
+        S.blGain = S.blGain || {};
+        if (!(S.blGain[name] > 0)) S.blGain[name] = ratio * Math.max(1, CFG.SENS_ROLL);
+        const bank = Math.abs(Number(av().aroll) || 0);
+        const rr = S.blLastBank !== undefined && dt > 0 ? Math.abs(bank - S.blLastBank) / dt : 99;
+        S.blLastBank = bank;
+        if (S.blFed > 3 && bank > 3 && rr < 2) S.blGain[name] += (bank / S.blFed - S.blGain[name]) * Math.min(1, dt / 3);
+        const E0 = lim / Math.max(0.5, S.blGain[name]);             // heading error that gives exactly the limit
+        if (!(S.blE > 0)) S.blE = E0;
+        if (bank > lim + 1) S.blE = Math.max(1, S.blE - 4 * dt * (bank - lim));            // still too much: feed less
+        else S.blE += (E0 - S.blE) * Math.min(1, dt / 2);
+        const err = angDiff(t, ph);
+        const want = clamp(err, -S.blE, S.blE);                      // heading error that gives at most the limit
+        // roll-in: the fed error (= bank) may only grow ROLL_RATE_DEG_S per second; shrinking (roll-out) is immediate
+        const maxStep = CFG.ROLL_RATE_DEG_S / Math.max(0.5, S.blGain[name]) * dt;
+        // on engage: start from the bank the aircraft already has, so a turn in progress isn't rolled out first
+        if (S.blCmd === undefined) S.blCmd = Math.sign(want) * Math.min(Math.abs(want), bank / Math.max(0.5, S.blGain[name]));
+        let cmd = S.loc !== 'off' ? want : S.blCmd;
+        if (Math.sign(want) !== Math.sign(cmd) && Math.abs(cmd) > 0.01) cmd = Math.sign(cmd) * Math.max(0, Math.abs(cmd) - maxStep * 2);   // reverse: roll back through wings level
+        else if (Math.abs(want) > Math.abs(cmd)) cmd = Math.sign(want) * Math.min(Math.abs(want), Math.abs(cmd) + maxStep);
+        else cmd = want;
+        if (Math.abs(cmd) < 0.01) cmd = want === 0 ? 0 : Math.sign(want) * Math.min(Math.abs(want), maxStep);
+        S.blCmd = cmd;
+        S.blFed = Math.abs(cmd);
+        if (Math.abs(cmd - err) < 0.01) return target;               // small corrections untouched
+        if (Math.abs(err) > S.blE && !S.blLogged) { S.blLogged = true; log('bank limit active: HDG/NAV turn at', CFG.TURN_RATE_DEG_S + '°/s, now max', lim.toFixed(0) + '° bank (LOC ' + CFG.MAX_BANK_DEG + '°)'); }
+        return wrap360(ph + cmd);
+    }
+
     function hookAutopilot() {
         const A = ap();
         if (!A || S.hooked || typeof A.turnOn !== 'function' || !A.values) return;
@@ -1055,19 +1163,14 @@
             if (typeof o !== 'function') return;
             A[FIELDS[f]] = function (v) {
                 // flight-plan waypoint values (ALT / SPD / V/S) are notes only: ignored when a waypoint becomes active
-                if (f !== 'course' && !S.inTurnOn && fpActivationCall()) {
-                    const nv = norm(f, v);
-                    const curT = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
-                    if (S.step && f === 'altitude' && nv !== null && nv > curT + 50 && nv > (altFt() || 0) + 100) {
-                        // STEP: climb to the higher flight-plan altitude at STEP_CLIMB_VS, level off there (V/S back to 0)
-                        S.tgt.altitude = nv; this.values.altitude = nv;
-                        S.tgt.verticalSpeed = CFG.STEP_CLIMB_VS; this.values.verticalSpeed = CFG.STEP_CLIMB_VS;
+                if (f === 'verticalSpeed' && S.step && !S.inTurnOn) { writeDisplays(); return; }   // STEP: V/S is locked
+                if (f !== 'course' && !S.inTurnOn && CFG.FP_VALUES_ARE_NOTES) {
+                    const userNow = performance.now() - (S.userPanelT || -1e9) < 1500;
+                    if (!userNow && (fpActivationCall() || fpValueMatch(f, v))) {
+                        if (S.fpIgnLog !== f + v) { S.fpIgnLog = f + v; log('flight plan', f, v, 'ignored (waypoint values are notes only)'); }
                         writeDisplays();
-                        log('STEP climb to', nv, 'ft at +' + CFG.STEP_CLIMB_VS + ' fpm');
                         return;
                     }
-                    log('flight plan', f, v, 'ignored (waypoint values are notes only' + (S.step && f === 'altitude' ? ', no step descents' : '') + ')');
-                    return;
                 }
                 const r = o.apply(this, arguments);
                 if (!S.inTurnOn) record(f, (v !== undefined && v !== null && v !== '' && isFinite(Number(v))) ? v : (this.values ? this.values[f] : null));
@@ -1124,7 +1227,7 @@
             if (close) { S.loc = 'off'; S.gs = 'off'; }
             S.locPhase = null;
             if (S.tgt.course !== null) S.tgt.course = Math.round(S.tgt.course) % 360;
-            S.gsVs = null; S.lnav = false; S.op = null; S.apVals = null; S.apCmd = null; S.apThrottle = false; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
+            S.gsVs = null; S.lnav = false; S.blCmd = undefined; S.op = null; S.apVals = null; S.apCmd = null; S.apThrottle = false; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
             const r = origTurnOff.apply(this, arguments);
             restoreValues(); writeDisplays();
             log('AP disengaged' + (close ? ' near the runway: LOC/GS off' : ''));
@@ -1185,8 +1288,11 @@
             if (c) for (const k in c) if (typeof c[k] === 'number') before[k] = c[k];
             let r;
             if (this.on) applySensitivity(this);
+            let savedCrs;
+            if (this.on && CFG.BANK_LIMIT) { savedCrs = this.values.course; this.values.course = bankLimitedCourse(this, savedCrs); }
             try { r = origUpdate.apply(this, arguments); }
             finally {
+                if (savedCrs !== undefined) this.values.course = savedCrs;
                 if (savedAlt !== null) this.values.altitude = savedAlt;
                 if (savedVs !== undefined) this.values.verticalSpeed = savedVs;
             }
@@ -1808,5 +1914,5 @@
         try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-HDG')) S.userHdgT = performance.now(); } catch (x) {}
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
-    log('loaded v1.8.3');
+    log('loaded v1.8.8');
 })();
