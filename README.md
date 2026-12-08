@@ -1,13 +1,11 @@
 # GeoFS-Autopilot-Pro
 
-An upgraded version of the default Autopilot panel in GeoFS. It adds a localizer and glideslope with realistic range.
+An upgraded version of the default Autopilot panel in GeoFS. It adds stepclimb mode, a localizer and glideslope with realistic range.
 
 - LOC range: 30nm
 - GS range: 15nm and within 8 degrees of the runway axis
 
 The panel is also visible when not turned on, which means you can set everything before engaging Autopilot.
-
-### I am currently testing step climbs, you can also choose to just not use them (because they're still in beta), just don't press the step button.
 
 See these images for reference:
 
@@ -45,7 +43,7 @@ Autopilot on with both the Localizer and Glideslope armed, which means they will
 
 # Current support
 
-The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight. I have recently tested every relevant vanilla aircraft on it's behavior with the autopilot, and every aircraft now has it's own autopilot profile, which makes the handling a lot better.
+The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight. I have recently tested every relevant vanilla aircraft on it's behavior with the autopilot, and every aircraft now has it's own autopilot profile, which makes the handling a lot better. I have also recently updated bank angle limiters on different altitudes and speeds, above FL250 your maximum bank angle will be a lot less steep. Also, when at 5000ft at 350 knots, your bank angle will be much steeper than when at 5000ft and 180 knots, like in real life.
 
 # How do the Localizer and Glideslope work?
 
