@@ -1,13 +1,20 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
 // @namespace    https://github.com/bpleeman
-// @version      1.8.8
+// @version      1.9.5
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 // Changelog
+// v1.9.5: smooth step climbs: V/S builds up to +1000 fpm in ~30 s and eases off before the new level (no jump)
+// v1.9.4: NAV flies FMS-style fly-by turns: ~25° bank (rate one at most), turn starts exactly R*tan(turn/2) before the waypoint and goes straight to the new course, so short legs keep their straight part (SIDs like VOLLA 3V)
+// v1.9.3: GS from below captures earlier (500 ft below), stays level and blends onto the path without getting above it; once on the path never more than 250 fpm steeper than the path (no diving)
+// v1.9.2: gradual GS capture: from below it stays level until the path comes down, and the first 20 s the V/S changes at most 70 fpm/s (no push-over jolt)
+// v1.9.1: BANK pad next to STEP (like Boeing's bank angle knob): AUTO / 10 / 15 / 20 / 25 / 30° max bank for HDG turns; click = next, right-click = previous; remembered
+// v1.9.0: turns are flown at the real turn RATE (measured), not at a fixed bank: GeoFS turns many heavies only ~half as fast as their bank suggests, which made very wide turns. The turn-rate factor is learnt per aircraft and remembered; NAV and LOC planning use it too. Max bank 30° (or the aircraft's max)
+// v1.8.9: steady bank in turns (no more pumping between ~8° and 18°: bank limit without fast feedback); fixed 'SYNC before initialization' warning at start
 // v1.8.8: NAV starts turns slightly earlier (plans at 93% of the bank) - better a bit early than overshooting
 // v1.8.7: less bank at high altitude (buffet margin): HDG/NAV bank limited from FL250 down to 15° at FL350; NAV turn anticipation uses the same bank
 // v1.8.6: airliner-style turns - HDG/NAV turns at half standard rate (~14° bank at 180 kts, max 25°) with a gentle roll-in (25° once LOC is armed/captured); NAV turn anticipation uses the same bank
@@ -44,14 +51,19 @@
         LOC_MIN_JOIN_NM: 8,        // only keep the current heading if it meets the centreline at least this far before the ILS
         GS_RANGE_NM: 15,           // glideslope usable range ...
         GS_MAX_ANGLE: 8,           // ... when within this many degrees of the runway axis
-        GS_CAPTURE_BELOW_FT: 250,  // captures when you are at most this far below the glide path ...
+        GS_CAPTURE_BELOW_FT: 500,  // captures when you are at most this far below the glide path (then it stays level until the path comes down) ...
         GS_CAPTURE_ABOVE_FT: 1500, // ... or at most this far above it (then it descends to the path)
         GS_GAIN: 1.6,              // ft/min of extra V/S per ft of glide path error
         GS_SMOOTH_S: 1.2,          // V/S command smoothing time constant (s)
         GS_SLEW_FPM_S: 400,        // max change of the V/S command per second
         GS_VS_MIN: -2500,
-        GS_VS_MAX: 0,              // never climb on the glideslope: too low = hold altitude until the path comes down
-        STEP_CLIMB_VS: 1000,       // STEP pad on: climb to a higher flight-plan ALT at this V/S (descents stay yours)
+        GS_VS_MAX: 0,
+        GS_GAIN_BELOW: 3.5,        // below the path: stronger, so it stays level until the path comes down to it (like a real GS capture from below)
+        GS_CAPTURE_S: 20,          // the first seconds after capture ...
+        GS_CAPTURE_SLEW_FPM_S: 70, // ... the V/S may change at most this fast (no sudden push-over), unless more is needed to not end up above the path
+        GS_MAX_STEEPER_FPM: 250,   // once on the path: never descend more than this much steeper than the path itself (no diving)              // never climb on the glideslope: too low = hold altitude until the path comes down
+        STEP_CLIMB_VS: 1000,
+        STEP_EASE_FPM_S: 30,       // step climbs: the V/S builds up / eases off at about this many fpm per second (~30 s to 1000 fpm)       // STEP pad on: climb to a higher flight-plan ALT at this V/S (descents stay yours)
         FP_VALUES_ARE_NOTES: true, // ALT / SPD / V/S entered in the GeoFS flight plan are not applied to the AP
         DISARM_ON_DISCONNECT_NM: 5,// AP disconnect closer than this to the ILS -> LOC/GS switch off
         DEFAULT_SLOPE_DEG: 3,
@@ -138,11 +150,15 @@
         OP_GUARD_AFTER_S: 10,      // the guard is not active in the first seconds after engaging (take-over moves the yoke)
         ENGAGE_MATCH_FRAMES: 8,    // frames used to match the elevator PID to your stick
         BANK_LIMIT: true,          // never bank more than MAX_BANK_DEG (or the aircraft's own max, if lower)
-        MAX_BANK_DEG: 25,          // limit while LOC is armed or captured (approach / intercept turns)
-        TURN_RATE_DEG_S: 1.5,      // HDG and NAV turns: half a standard-rate turn, like ATC vectors (wide and smooth)
+        MAX_BANK_DEG: 30,          // never more bank than this (or the aircraft's own max); also the limit while LOC is armed/captured
+        NAV_TURN_RATE_DEG_S: 3,    // NAV (flight plan) turns: like an FMS, up to rate one ...
+        NAV_TURN_BANK: 25,
+        NAV_ROLL_RATE_DEG_S: 5,    // NAV rolls into its turns a bit quicker than HDG (a fly-by turn has to start on time)         // ... at most this bank (an Airbus/Boeing in NAV/LNAV turns at ~25°, max 30° to catch up)
+        TURN_RATE_DEG_S: 1.8,      // HDG and NAV turns: about 60% of a standard-rate turn, like ATC vectors (~17° bank at 200 kts)
         TURN_BANK_HIGH_FROM_FT: 25000, // above this altitude the HDG/NAV bank is reduced (buffet margin, like real airliners)...
         TURN_BANK_HIGH_FULL_FT: 35000, // ...down to TURN_BANK_HIGH at this altitude and above
         TURN_BANK_HIGH: 15,
+        TURN_SETTLE_S: 7,          // HDG/NAV: the last part of a turn settles on the new heading in about this many seconds
         TURN_BANK_MIN: 10,         // ...the bank that gives that rate, but never less than this (slow) or more than MAX_BANK_DEG (fast)
         ROLL_RATE_DEG_S: 3,        // bank builds up at most this fast when a turn starts (roll-out stays natural)
         JOYSTICK_OVERRIDE: true,
@@ -178,7 +194,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.8.8';
+    S.version = '1.9.5';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -347,7 +363,7 @@
 
     // ------------------------------------------------------------ UI: LOC / GS pads next to the panel
     // LOC / GS are clones of the native AUTOPILOT pad, so they get exactly the same pill shape and colours
-    const WANT = { loc: 'transp-pad', gs: 'transp-pad', step: 'transp-pad' };
+    const WANT = { loc: 'transp-pad', gs: 'transp-pad', step: 'transp-pad', bank: 'transp-pad' };
         function makePad(native, key, text) {
         const p = native.cloneNode(true);             // markup + classes only, no GeoFS event handlers
         const cs = getComputedStyle(native);
@@ -388,10 +404,15 @@
         wrap.appendChild(makePad(native, 'loc', 'LOC'));
         wrap.appendChild(makePad(native, 'gs', 'GS'));
         wrap.appendChild(makePad(native, 'step', 'STEP'));
+        wrap.appendChild(makePad(native, 'bank', 'BANK'));
         bar.appendChild(wrap);
         wrap.querySelector('[data-applus="loc"]').addEventListener('click', e => { e.stopPropagation(); toggleLOC(); });
         wrap.querySelector('[data-applus="gs"]').addEventListener('click', e => { e.stopPropagation(); toggleGS(); });
         wrap.querySelector('[data-applus="step"]').addEventListener('click', e => { e.stopPropagation(); setStep(!S.step); });
+        // BANK: click = next setting (AUTO > 10 > 15 > 20 > 25 > 30 > AUTO), right-click = previous
+        const bankPad = wrap.querySelector('[data-applus="bank"]');
+        bankPad.addEventListener('click', e => { e.stopPropagation(); cycleBank(1); });
+        bankPad.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); cycleBank(-1); });
         ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'dblclick', 'mouseover', 'mouseout', 'pointerover', 'pointerout'].forEach(ev => wrap.addEventListener(ev, e => e.stopPropagation()));
         log('LOC / GS pads added');
     }
@@ -416,7 +437,7 @@
         wrap.style.left = left + 'px';
         wrap.style.top = top + 'px';
     }
-    const TIPS = { loc: '', gs: '', step: '' };
+    const TIPS = { loc: '', gs: '', step: '', bank: '' };
     function setBtn(which, state, text, tip) {
         const b = document.querySelector(`.geofs-applus-pad[data-applus="${which}"]`);
         if (!b) return;
@@ -476,6 +497,7 @@
     function captureGS(g) {
         S.gs = 'captured';
         S.gsVs = Math.min(0, Number(av().verticalSpeed) || 0);
+        S.gsCapT = performance.now(); S.gsEst = false;
         log('GS captured at', g.d.toFixed(1), 'NM,', Math.round(-g.err), 'ft from the path');
     }
     // armed -> captured as soon as possible; captured -> armed when you leave the usable area
@@ -514,8 +536,8 @@
             if (Number(d.targetBankAngleRatio) > 0) ratio = Number(d.targetBankAngleRatio);
         } catch (e) {}
         const bank = bankOverride ? clamp(bankOverride, 5, maxBank) : Math.max(8, maxBank * CFG.LOC_TURN_BANK_FRAC);
-        const R = v * v / (9.81 * Math.tan(rad(bank)));               // turn radius (m)
-        return { v, bank, R, maxBank, rate: deg(v / R), lead: bank / ratio };  // rate in deg/s, lead = heading offset that gives `bank`
+        const R = v * v / (9.81 * Math.tan(rad(bank)) * turnK());     // turn radius (m), with GeoFS's real turn rate
+        return { v, bank, R, maxBank, rate: deg(v / R), lead: bank / (ratio * hdgLoopGain()) };  // rate in deg/s, lead = heading offset that gives `bank`
     }
     // cross-track distance (m) at which a turn of `interceptDeg` must start to roll out on the centreline
     function turnLeadM(interceptDeg) {
@@ -656,10 +678,20 @@
         // ---- GS
         if (S.gs === 'captured' && g.err !== null) {
             const pathVs = -groundSpeedKts() * 101.2686 * Math.tan(rad(g.ils.slope));
-            const raw = clamp(pathVs + g.err * CFG.GS_GAIN, CFG.GS_VS_MIN, CFG.GS_VS_MAX);
+            const gain = g.err > 0 ? CFG.GS_GAIN_BELOW : CFG.GS_GAIN;
+            if (Math.abs(g.err) < 40) S.gsEst = true;                  // on the path once: from now on no diving
+            const vsMin = S.gsEst ? pathVs - CFG.GS_MAX_STEEPER_FPM : CFG.GS_VS_MIN;
+            const raw = clamp(pathVs + g.err * gain, vsMin, CFG.GS_VS_MAX);
             if (S.gsVs === null) S.gsVs = raw;
-            const lp = S.gsVs + (raw - S.gsVs) * Math.min(1, dt / CFG.GS_SMOOTH_S);
-            const maxStep = CFG.GS_SLEW_FPM_S * dt;
+            // gentle push-over right after capture, then the normal (quicker) tracking
+            const sinceCap = S.gsCapT ? (performance.now() - S.gsCapT) / 1000 : 99;
+            const capF = clamp(sinceCap / CFG.GS_CAPTURE_S, 0, 1);
+            const lp = S.gsVs + (raw - S.gsVs) * Math.min(1, dt / (CFG.GS_SMOOTH_S + 2 * (1 - capF)));
+            let slew = CFG.GS_CAPTURE_SLEW_FPM_S + (CFG.GS_SLEW_FPM_S - CFG.GS_CAPTURE_SLEW_FPM_S) * capF;
+            // below the path: change at least fast enough to blend onto it without passing above it
+            // (needed rate = dV^2 / (2 * remaining height), V/S in fpm, height in ft -> fpm/s)
+            if (g.err > 0) slew = Math.max(slew, Math.min(CFG.GS_SLEW_FPM_S, Math.pow(Math.max(0, S.gsVs - pathVs), 2) / (120 * Math.max(5, g.err))));
+            const maxStep = slew * dt;
             S.gsVs = Math.min(0, S.gsVs + clamp(lp - S.gsVs, -maxStep, maxStep));
             A.values.verticalSpeed = S.gsVs;
             S.tgt.verticalSpeed = Math.round(S.gsVs);
@@ -688,13 +720,13 @@
     function lnavTurnRadiusNm() {
         let maxBank = 25;
         try { const d = geofs.autopilot.definition; if (Number(d.maxBankAngle) > 0) maxBank = Number(d.maxBankAngle); } catch (e) {}
-        if (CFG.BANK_LIMIT) maxBank = Math.min(maxBank, turnBankDeg());
+        if (CFG.BANK_LIMIT) maxBank = Math.min(maxBank, navBankDeg());
         const v = Math.max(60, groundSpeedKts()) * 0.514444;
         // turn radius + the distance flown while the bank builds up (roll-in)
-        const rollIn = CFG.BANK_LIMIT ? v * (maxBank / Math.max(0.5, CFG.ROLL_RATE_DEG_S)) / 2 : 0;
+        const rollIn = CFG.BANK_LIMIT ? v * (maxBank / Math.max(0.5, CFG.NAV_ROLL_RATE_DEG_S)) / 2 : 0;
         // with the bank limit the turn is flown at exactly that bank; without it GeoFS may bank a bit less (margin)
-        const planBank = CFG.BANK_LIMIT ? maxBank * 0.93 : maxBank * CFG.LNAV_BANK_FRAC;
-        return (v * v / (9.81 * Math.tan(rad(planBank))) + rollIn) / NM_TO_M;
+        const planBank = CFG.BANK_LIMIT ? maxBank * 0.95 : maxBank * CFG.LNAV_BANK_FRAC;
+        return (v * v / (9.81 * Math.tan(rad(planBank)) * turnK()) + rollIn) / NM_TO_M;
     }
     function lnavStep() {
         const A = ap(); const wps = fpWaypoints(), me = ownPos();
@@ -728,10 +760,24 @@
         const gs = isFinite(gsRaw) && gsRaw > 0 ? gsRaw : groundSpeedKts();      // fallback: own ground speed from the position
         let lead = Math.max(CFG.LNAV_LEAD_MIN_NM, gs * CFG.LNAV_LEAD_S / 3600);
         const isLast = S.lnavIdx >= wps.length - 1;
+        let turn = 0;
         if (CFG.LNAV_TURN_ANTICIPATION && !isLast) {
-            const nxt = wps[S.lnavIdx + 1], inCrs = leg ? bearingDeg(S.lnavFrom, wp) : brg;
-            const turn = Math.abs(angDiff(bearingDeg(wp, nxt), inCrs));
-            lead = Math.max(lead, lnavTurnRadiusNm() * Math.tan(rad(Math.min(turn, 120) / 2)));
+            // the turn still to make: from where the aircraft is actually heading (on a very short leg, e.g. two
+            // waypoints close together, it never lines up with that leg, so the leg's course would understate the turn)
+            const trk = S.track !== null ? S.track : planeHeading();
+            // (while still in the previous turn the leg's course is used: that turn will end on it)
+            const nxt = wps[S.lnavIdx + 1], inCrs = trk !== null && !S.lnavTurning ? trk : (leg ? bearingDeg(S.lnavFrom, wp) : brg);
+            turn = Math.abs(angDiff(bearingDeg(wp, nxt), inCrs));
+            // fly-by turn like an FMS: start exactly R*tan(turn/2) before the waypoint, so short legs keep a straight
+            // part between two turns (the fixed time lead is only used for small turns)
+            if (turn >= 8) lead = Math.max(0.2, lnavTurnRadiusNm() * Math.tan(rad(Math.min(turn, 120) / 2)));
+            // two waypoints close together: if the turn at the NEXT waypoint has to start before this one is reached,
+            // move on to the next one already (otherwise that turn starts late and swings wide)
+            if (S.lnavIdx + 2 < wps.length) {
+                const nxt2 = wps[S.lnavIdx + 2], legN = distNm(wp, nxt);
+                const turn2 = Math.abs(angDiff(bearingDeg(nxt, nxt2), turn >= 8 ? bearingDeg(wp, nxt) : inCrs));
+                if (turn2 >= 8) lead = Math.max(lead, lnavTurnRadiusNm() * Math.tan(rad(Math.min(turn2, 120) / 2)) - legN);
+            }
         }
         // distance still to go ALONG the leg (so a waypoint passed abeam counts as passed, wherever you are sideways)
         const toGo = leg ? leg.remain : d;
@@ -740,13 +786,20 @@
         if (!isLast && (inLead || behind)) {                                       // only forwards; the last one keeps being flown to
             S.lnavIdx++;
             S.lnavFromIdx = S.lnavIdx - 1;                                         // next leg starts at the waypoint just reached
-            S.lnavFrom = null; S.lnavXtkPrev = null; S.lnavSeqT = performance.now();
+            S.lnavFrom = null; S.lnavXtkPrev = null; S.lnavSeqT = performance.now(); S.lnavTurning = turn >= 8;
             log('NAV: waypoint #' + S.lnavIdx + (behind && !inLead ? ' passed abeam' : ' reached (lead ' + lead.toFixed(2) + ' NM)') + ', next #' + (S.lnavIdx + 1));
             return;
         }
         // steering: follow the leg, rejoining it at an angle that shrinks as you get closer to it; wind via the crab angle
         let track = brg;
-        if (CFG.LNAV_LEG_TRACKING && leg && !(isLast && toGo < lead)) {
+        // in the fly-by turn: turn straight to the new leg's course (the turn itself brings you onto the leg),
+        // cross-track tracking takes over once the turn is nearly done
+        if (S.lnavTurning && leg) {
+            const t0 = S.track !== null ? S.track : planeHeading();
+            if (t0 === null || Math.abs(angDiff(leg.crs, t0)) < 12 || performance.now() - (S.lnavSeqT || 0) > 90000) S.lnavTurning = false;
+        }
+        if (S.lnavTurning && leg) track = leg.crs;
+        else if (CFG.LNAV_LEG_TRACKING && leg && !(isLast && toGo < lead)) {
             const look = Math.max(CFG.LNAV_LOOKAHEAD_MIN_NM, gs * CFG.LNAV_LOOKAHEAD_S / 3600);
             // damping like LOC: use where the cross-track error will be in LOC_TD s when that is closer (no S-curves)
             const now = performance.now();
@@ -1012,7 +1065,16 @@
         S.vsSm = rate > 1e8 ? vsUser : S.vsSm + clamp(vsUser - S.vsSm, -rate * dt, rate * dt);
         if (S.step) {
             const diffS = alt - cur;
-            if (diffS > 20) return { mode: 'toward', alt, vs: Math.min(S.vsSm, CFG.STEP_CLIMB_VS) };
+            if (diffS > 20) {
+                // smooth step climb: V/S builds up gently to STEP_CLIMB_VS and is eased off again before the new level
+                if (!(S.stepVs >= 0)) S.stepVs = clamp(Number(av().verticalSpeed) || 0, 0, CFG.STEP_CLIMB_VS);
+                const ease = Math.min(CFG.STEP_CLIMB_VS, Math.sqrt(120 * CFG.STEP_EASE_FPM_S * diffS), 4 * diffS);
+                const want = Math.max(0, ease);
+                const up = CFG.STEP_EASE_FPM_S * dt;
+                S.stepVs += clamp(want - S.stepVs, -2 * up, up);           // easing off may go a bit quicker than building up
+                return { mode: 'toward', alt, vs: Math.max(1, S.stepVs) };
+            }
+            S.stepVs = null;
             if (diffS < -20 && !(S.stepHoldAlt > 0)) S.stepHoldAlt = cur;            // ALT below you: cruise where you are
             if (diffS >= -20) S.stepHoldAlt = null;
             const ha = S.stepHoldAlt > 0 ? S.stepHoldAlt : alt;
@@ -1097,46 +1159,110 @@
     // ---- bank limit: GeoFS banks in proportion to the heading error, so a big heading change (or the stronger roll
     // gains) can bank far past what the aircraft should. GeoFS only ever gets a heading error that keeps the bank
     // within the limit; the limit adapts to the measured bank, so it works whatever GeoFS's own gains are.
+    // BANK selector (like Boeing's bank angle knob): AUTO or a fixed max bank for HDG turns. NAV and LOC stay automatic.
+    const BANK_STEPS = [0, 10, 15, 20, 25, 30];                       // 0 = AUTO
+    function bankSel() {
+        if (S.bankSel === undefined) { S.bankSel = 0; try { const v = Number(localStorage.getItem('applus_bank')); if (BANK_STEPS.indexOf(v) >= 0) S.bankSel = v; } catch (e) {} }
+        return S.bankSel;
+    }
+    function cycleBank(dir) {
+        const i = BANK_STEPS.indexOf(bankSel());
+        S.bankSel = BANK_STEPS[(i + dir + BANK_STEPS.length) % BANK_STEPS.length];
+        try { localStorage.setItem('applus_bank', String(S.bankSel)); } catch (e) {}
+        log('BANK', S.bankSel ? 'max ' + S.bankSel + '° in HDG' : 'AUTO');
+    }
     function bankLimitDeg(A) {
         const d = (A && A.definition) || {};
         const m = Number(d.maxBankAngle) > 0 ? Number(d.maxBankAngle) : 25;
-        return Math.min(m, S.loc !== 'off' ? CFG.MAX_BANK_DEG : turnBankDeg());
+        if (S.loc !== 'off') return Math.min(m, CFG.MAX_BANK_DEG);
+        if (!S.lnav && bankSel() > 0) return Math.min(m, bankSel());   // HDG with a selected bank
+        if (S.lnav) return Math.min(m, CFG.MAX_BANK_DEG, navBankDeg());      // NAV: the bank its turns are planned with
+        return Math.min(m, turnBankDeg());
     }
-    // bank for a turn at TURN_RATE_DEG_S at the present speed: ~14° at 180 kts, ~25° at 330 kts
-    function turnBankDeg() {
-        const v = Math.max(60, groundSpeedKts()) * 0.514444;
-        const b = deg(Math.atan(v * rad(CFG.TURN_RATE_DEG_S) / 9.81));
-        let max = CFG.MAX_BANK_DEG;
+    // GeoFS does not turn every aircraft as fast as its bank says (no rudder coordination: it slips). turnK = measured
+    // turn rate / physical turn rate for that bank. Learnt per aircraft in steady turns, remembered between flights.
+    function tasMs() {
+        const v = av(); const t = Number(v.ktas);
+        return Math.max(60, t > 30 ? t : groundSpeedKts()) * 0.514444;
+    }
+    function turnK() {
+        const name = acName() || '?';
+        if (!S.turnK) { S.turnK = {}; try { S.turnK = JSON.parse(localStorage.getItem('applus_turnk') || '{}') || {}; } catch (e) {} }
+        const k = Number(S.turnK[name]);
+        return k > 0 ? clamp(k, 0.3, 1.5) : 1;
+    }
+    function learnTurnK(dt) {
+        const now = performance.now(), ph = planeHeading(), bank = Math.abs(Number(av().aroll) || 0);
+        if (ph === null) return;
+        if (!S.tkS || now - S.tkS.t > 3000) { S.tkS = { t: now, h: ph, b: bank, n: 0, bs: 0 }; return; }
+        S.tkS.n++; S.tkS.bs += bank;
+        const el = (now - S.tkS.t) / 1000;
+        if (el < 2) return;
+        const rate = Math.abs(angDiff(ph, S.tkS.h)) / el, bAvg = S.tkS.bs / S.tkS.n;
+        const steady = Math.abs(bank - S.tkS.b) < 2 && bAvg > 6 && bAvg < 40;
+        S.tkS = { t: now, h: ph, b: bank, n: 0, bs: 0 };
+        if (!steady) return;
+        const phys = deg(9.81 * Math.tan(rad(bAvg)) / tasMs());
+        if (!(phys > 0.2)) return;
+        const name = acName() || '?', k0 = turnK();
+        const k = clamp(k0 + (rate / phys - k0) * 0.4, 0.3, 1.5);        // settles within one or two turns
+        S.turnK[name] = Math.round(k * 1000) / 1000;
+        if (Math.abs(k - k0) > 0.05 || !S.tkLogged) { S.tkLogged = true; log('turn rate factor', name + ':', k.toFixed(2), '(' + rate.toFixed(2) + '°/s at', bAvg.toFixed(0) + '° bank)'); }
+        S.tkSaveT = S.tkSaveT || 0;
+        if (now - S.tkSaveT > 10000) { S.tkSaveT = now; try { localStorage.setItem('applus_turnk', JSON.stringify(S.turnK)); } catch (e) {} }
+    }
+    // bank for a turn at TURN_RATE_DEG_S at the present speed (corrected for how fast GeoFS really turns this aircraft)
+    function navBankDeg() { return turnBankDeg(CFG.NAV_TURN_RATE_DEG_S, CFG.NAV_TURN_BANK); }
+    function turnBankDeg(rateDeg, cap) {
+        const v = tasMs();
+        const b = deg(Math.atan(v * rad(rateDeg || CFG.TURN_RATE_DEG_S) / (9.81 * turnK())));
+        let max = Math.min(CFG.MAX_BANK_DEG, cap || 99);
         const alt = altFt();
         if (alt !== null && alt > CFG.TURN_BANK_HIGH_FROM_FT) {
             const f = clamp((alt - CFG.TURN_BANK_HIGH_FROM_FT) / Math.max(1, CFG.TURN_BANK_HIGH_FULL_FT - CFG.TURN_BANK_HIGH_FROM_FT), 0, 1);
-            max = Math.min(max, CFG.MAX_BANK_DEG + (CFG.TURN_BANK_HIGH - CFG.MAX_BANK_DEG) * f);
+            // TURN_BANK_HIGH is what a real airliner uses; an aircraft that GeoFS turns slower may bank more to get the same turn
+            const high = clamp(deg(Math.atan(Math.tan(rad(CFG.TURN_BANK_HIGH)) / turnK())), CFG.TURN_BANK_HIGH, 25);
+            max = Math.min(max, max + (high - max) * f);
         }
         return clamp(b, Math.min(CFG.TURN_BANK_MIN, max), max);
+    }
+    // how much the heading error fed to GeoFS is enlarged, so every aircraft settles on a heading in ~TURN_SETTLE_S
+    function hdgLoopGain() {
+        if (!CFG.BANK_LIMIT) return 1;
+        let ratio = 2; try { const r0 = Number(geofs.autopilot.definition.targetBankAngleRatio); if (r0 > 0) ratio = r0; } catch (e) {}
+        const g = (S.blGain && S.blGain[acName() || '?']) || ratio;
+        const tauNat = tasMs() / (9.81 * turnK() * Math.max(0.3, g));
+        return clamp(tauNat / CFG.TURN_SETTLE_S, 1, 4);
     }
     function bankLimitedCourse(A, target) {
         const t = Number(target), ph = planeHeading();
         if (!isFinite(t) || ph === null) return target;
         const now = performance.now();
         const dt = S.blT ? clamp((now - S.blT) / 1000, 0, 0.25) : 0; S.blT = now;
+        learnTurnK(dt);
         const lim = bankLimitDeg(A);
         let ratio = 2; try { if (Number(A.definition.targetBankAngleRatio) > 0) ratio = Number(A.definition.targetBankAngleRatio); } catch (e) {}
-        // how much bank GeoFS really gives per degree of heading error (learnt in steady turns, per aircraft)
+        // how much bank GeoFS gives per degree of heading error: starts at the aircraft's own ratio and is only
+        // corrected slowly, in a steady turn at the limit (no fast feedback - that made the bank pump up and down)
         const name = acName() || '?';
         S.blGain = S.blGain || {};
-        if (!(S.blGain[name] > 0)) S.blGain[name] = ratio * Math.max(1, CFG.SENS_ROLL);
+        if (!(S.blGain[name] > 0)) S.blGain[name] = ratio;
         const bank = Math.abs(Number(av().aroll) || 0);
         const rr = S.blLastBank !== undefined && dt > 0 ? Math.abs(bank - S.blLastBank) / dt : 99;
         S.blLastBank = bank;
-        if (S.blFed > 3 && bank > 3 && rr < 2) S.blGain[name] += (bank / S.blFed - S.blGain[name]) * Math.min(1, dt / 3);
-        const E0 = lim / Math.max(0.5, S.blGain[name]);             // heading error that gives exactly the limit
-        if (!(S.blE > 0)) S.blE = E0;
-        if (bank > lim + 1) S.blE = Math.max(1, S.blE - 4 * dt * (bank - lim));            // still too much: feed less
-        else S.blE += (E0 - S.blE) * Math.min(1, dt / 2);
+        // the limit itself moves smoothly (it depends on speed and altitude)
+        S.blLim = S.blLim > 0 ? S.blLim + clamp(lim - S.blLim, -1 * dt, 1 * dt) : lim;
+        S.blE = S.blLim / Math.max(0.3, S.blGain[name]);            // heading error that gives exactly the limit
+        // slow safety net in case GeoFS gives more bank than its ratio says: steadily too steep -> feed less (never fast)
+        S.blOverT = bank > S.blLim + 1.5 && rr < 1 ? (S.blOverT || 0) + dt : 0;
+        if (S.blOverT > 2) S.blGain[name] = Math.min(ratio * 3, S.blGain[name] * (1 + 0.15 * dt));
         const err = angDiff(t, ph);
-        const want = clamp(err, -S.blE, S.blE);                      // heading error that gives at most the limit
+        // GeoFS rolls out proportionally (bank = ratio x heading error). On a slow-turning aircraft that roll-out takes
+        // ~25 s and it drifts wide; feeding a larger error makes it settle in ~TURN_SETTLE_S (LOC's turn plan accounts for it).
+        const G = hdgLoopGain();
+        const want = clamp(err * G, -S.blE, S.blE);                  // heading error that gives at most the limit
         // roll-in: the fed error (= bank) may only grow ROLL_RATE_DEG_S per second; shrinking (roll-out) is immediate
-        const maxStep = CFG.ROLL_RATE_DEG_S / Math.max(0.5, S.blGain[name]) * dt;
+        const maxStep = (S.lnav ? CFG.NAV_ROLL_RATE_DEG_S : CFG.ROLL_RATE_DEG_S) / Math.max(0.5, S.blGain[name]) * dt;
         // on engage: start from the bank the aircraft already has, so a turn in progress isn't rolled out first
         if (S.blCmd === undefined) S.blCmd = Math.sign(want) * Math.min(Math.abs(want), bank / Math.max(0.5, S.blGain[name]));
         let cmd = S.loc !== 'off' ? want : S.blCmd;
@@ -1146,7 +1272,7 @@
         if (Math.abs(cmd) < 0.01) cmd = want === 0 ? 0 : Math.sign(want) * Math.min(Math.abs(want), maxStep);
         S.blCmd = cmd;
         S.blFed = Math.abs(cmd);
-        if (Math.abs(cmd - err) < 0.01) return target;               // small corrections untouched
+        if (Math.abs(cmd - err) < 0.01) return target;               // nothing to change
         if (Math.abs(err) > S.blE && !S.blLogged) { S.blLogged = true; log('bank limit active: HDG/NAV turn at', CFG.TURN_RATE_DEG_S + '°/s, now max', lim.toFixed(0) + '° bank (LOC ' + CFG.MAX_BANK_DEG + '°)'); }
         return wrap360(ph + cmd);
     }
@@ -1289,10 +1415,16 @@
             let r;
             if (this.on) applySensitivity(this);
             let savedCrs;
-            if (this.on && CFG.BANK_LIMIT) { savedCrs = this.values.course; this.values.course = bankLimitedCourse(this, savedCrs); }
+            let savedMaxBank;
+            if (this.on && CFG.BANK_LIMIT) {
+                savedCrs = this.values.course; this.values.course = bankLimitedCourse(this, savedCrs);
+                // GeoFS clamps its target bank to definition.maxBankAngle: let it clamp at our limit too (no feedback needed)
+                try { if (this.definition && S.blLim > 0 && Number(this.definition.maxBankAngle) > S.blLim) { savedMaxBank = this.definition.maxBankAngle; this.definition.maxBankAngle = S.blLim; } } catch (e) {}
+            }
             try { r = origUpdate.apply(this, arguments); }
             finally {
                 if (savedCrs !== undefined) this.values.course = savedCrs;
+                if (savedMaxBank !== undefined) this.definition.maxBankAngle = savedMaxBank;
                 if (savedAlt !== null) this.values.altitude = savedAlt;
                 if (savedVs !== undefined) this.values.verticalSpeed = savedVs;
             }
@@ -1631,7 +1763,7 @@
         const ownT = A && A.on && ap_ && Math.abs(t - ap_.thr) < 1e-9;
         S.userIn = { pitch: ownP ? u.pitch : p, thr: ownT ? u.thr : t, t: performance.now() };
     }
-    let SYNC = null;
+    var SYNC = null;   // var: the tick can run before this line (no 'before initialization' error)
     function buildSync() {
         const css = document.createElement('style');
         css.textContent = `
@@ -1713,7 +1845,7 @@
         return { L, R, T, B, cx, radio, vertical };
     }
     function syncIndicator() {
-        if (!CFG.SYNC_INDICATOR || typeof document.createElement !== 'function' || !document.body) return;
+        if (!S.ready || !CFG.SYNC_INDICATOR || typeof document.createElement !== 'function' || !document.body) return;   // not before the whole script has loaded
         const A = ap();
         if (!SYNC) buildSync();
         // hidden together with the GeoFS UI (H key): only shown while the autopilot panel itself is visible
@@ -1892,6 +2024,12 @@
             else setBtn('gs', S.gs, S.gs === 'armed' ? 'ARM' : 'CAP', gsTip);
         }
 
+        {
+            const bs = bankSel();
+            setBtn('bank', 'off', bs ? bs + '°' : 'AUTO',
+                (bs ? 'HDG turns at max ' + bs + '° bank' : 'AUTO: HDG turns at ~' + CFG.TURN_RATE_DEG_S + '°/s, bank chosen for the speed and altitude') +
+                ' (NAV and LOC always AUTO). Click: next, right-click: previous');
+        }
         setBtn('step', S.step ? 'captured' : 'off', S.step ? 'ON' : '',
             S.step ? 'Step climbs ON: a higher flight-plan ALT is flown at +' + CFG.STEP_CLIMB_VS + ' fpm (no descents)'
                    : 'Step climbs OFF: flight-plan ALT / SPD / V/S are notes only');
@@ -1914,5 +2052,6 @@
         try { if (e.target && e.target.closest && e.target.closest('.geofs-autopilot-HDG')) S.userHdgT = performance.now(); } catch (x) {}
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
-    log('loaded v1.8.8');
+    S.ready = true;
+    log('loaded v1.9.5');
 })();
