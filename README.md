@@ -38,12 +38,12 @@ Autopilot off but both the Localizer and Glideslope are available.
 
 <img width="819" height="61" alt="Screenshot 2026-11-20 at 01 22 49" src="https://github.com/user-attachments/assets/de4db173-fa27-474b-b3ba-591c431d5e3c" />
 
-Autopilot on with both the Localizer and Glideslope armed, which means they will automatically capture as soon as they're available.
+Autopilot on with both the Localizer and Glide slope armed, which means they will automatically capture as soon as they're available.
 
 
 # Current support
 
-The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight. I have recently tested every relevant vanilla aircraft on it's behavior with the autopilot, and every aircraft now has it's own autopilot profile, which makes the handling a lot better. I have also recently updated bank angle limiters on different altitudes and speeds, above FL250 your maximum bank angle will be a lot less steep. Also, when at 5000ft at 350 knots, your bank angle will be much steeper than when at 5000ft and 180 knots, like in real life.
+The autopilot panel works with every aircraft in GeoFS, however it has been customized and optimized for all major vanilla aircraft, so aircraft which are most likely to be used on a passenger flight. I have recently tested every relevant vanilla aircraft on it's behavior with the autopilot, and every aircraft now has it's own autopilot profile, which makes the handling a lot better. Bank angle has recently been updated, you can adjust it to your own preferences, or just keep it on auto.
 
 # How do the Localizer and Glideslope work?
 
