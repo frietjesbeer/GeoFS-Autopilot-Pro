@@ -1,6 +1,6 @@
 # GeoFS-Autopilot-Pro
 
-An upgraded version of the default Autopilot panel in GeoFS. It adds stepclimb mode, a localizer and glideslope with realistic range.
+An upgraded version of the default Autopilot panel in GeoFS. It adds stepclimb mode, a bank angle limiter, a localizer and glideslope with realistic range.
 
 - LOC range: 30nm
 - GS range: 15nm and within 8 degrees of the runway axis
