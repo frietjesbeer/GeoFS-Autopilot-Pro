@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
 // @namespace    https://github.com/bpleeman
-// @version      1.9.5
+// @version      1.9.7
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 // Changelog
+// v1.9.7: trim is never part of the AP override (S.apVals): the AP may still trim, but your trim (Trim Override) is not written over it after every controls update (fix from the Flight Controls session)
+// v1.9.6: AP disconnect always goes through first (nothing of the script can block it); an engage within 1.5 s after a disconnect is ignored (button firing twice); AP going off by other means is cleaned up too
 // v1.9.5: smooth step climbs: V/S builds up to +1000 fpm in ~30 s and eases off before the new level (no jump)
 // v1.9.4: NAV flies FMS-style fly-by turns: ~25° bank (rate one at most), turn starts exactly R*tan(turn/2) before the waypoint and goes straight to the new course, so short legs keep their straight part (SIDs like VOLLA 3V)
 // v1.9.3: GS from below captures earlier (500 ft below), stays level and blends onto the path without getting above it; once on the path never more than 250 fpm steeper than the path (no diving)
@@ -62,6 +64,7 @@
         GS_CAPTURE_S: 20,          // the first seconds after capture ...
         GS_CAPTURE_SLEW_FPM_S: 70, // ... the V/S may change at most this fast (no sudden push-over), unless more is needed to not end up above the path
         GS_MAX_STEEPER_FPM: 250,   // once on the path: never descend more than this much steeper than the path itself (no diving)              // never climb on the glideslope: too low = hold altitude until the path comes down
+        AP_REENGAGE_BLOCK_S: 1.5,  // an AP engage this soon after a disconnect is ignored (a button that fires twice)
         STEP_CLIMB_VS: 1000,
         STEP_EASE_FPM_S: 30,       // step climbs: the V/S builds up / eases off at about this many fpm per second (~30 s to 1000 fpm)       // STEP pad on: climb to a higher flight-plan ALT at this V/S (descents stay yours)
         FP_VALUES_ARE_NOTES: true, // ALT / SPD / V/S entered in the GeoFS flight plan are not applied to the AP
@@ -194,7 +197,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.9.5';
+    S.version = '1.9.7';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -993,6 +996,17 @@
         } catch (e) {}
         log('pitch PIDs primed: pitch', th.toFixed(1) + '°, elevator', el.toFixed(2) + tuned);
     }
+    // everything that has to happen when the AP goes off (via turnOff, or when GeoFS clears .on directly)
+    function apOffCleanup(why) {
+        const g = S.lastG;
+        const close = g && g.d <= CFG.DISARM_ON_DISCONNECT_NM;
+        if (close) { S.loc = 'off'; S.gs = 'off'; }
+        S.locPhase = null;
+        if (S.tgt.course !== null) S.tgt.course = Math.round(S.tgt.course) % 360;
+        S.gsVs = null; S.lnav = false; S.blCmd = undefined; S.op = null; S.apVals = null; S.apCmd = null; S.apThrottle = false; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
+        try { restoreValues(); writeDisplays(); } catch (e) {}
+        log(why + (close ? ' near the runway: LOC/GS off' : ''));
+    }
     function resetGuard() { S.pg = { active: false, badT: 0, I: 0, out: undefined, lastTh: null, lastT: 0 }; }
     function pitchGuard(A) {
         if (!CFG.PITCH_GUARD) return;
@@ -1320,6 +1334,12 @@
 
         origTurnOn = A.turnOn;
         A.turnOn = MY.turnOn = function () {
+            // a disconnect button that fires twice (press + release, or a double click) would switch the AP straight
+            // back on: an engage within AP_REENGAGE_BLOCK_S of a disconnect is ignored
+            if (S.apOffT && performance.now() - S.apOffT < CFG.AP_REENGAGE_BLOCK_S * 1000) {
+                log('AP engage ignored: came', ((performance.now() - S.apOffT) / 1000).toFixed(1) + ' s after a disconnect (button fired twice?)');
+                return;
+            }
             const keep = Object.assign({}, S.tgt), wasSet = Object.assign({}, S.set);
             S.inTurnOn = true;
             let r;
@@ -1343,20 +1363,18 @@
             S.apVals = null; S.sm = null; S.vsHoldAlt = altFt(); S.vsPrevUser = undefined; S.vsSm = null; S.viToward = false; S.cem = { n: 0 }; S.engageT = performance.now(); S.userElev = {}; S.engageFrames = 0; S.engageF = null; S.op = null;
             writeDisplays();
             log('AP engaged with', Object.assign({}, S.tgt));
+            S.wasOn = true;
             return r;
         };
 
         origTurnOff = A.turnOff;
         A.turnOff = MY.turnOff = function () {
-            const g = S.lastG || ilsGeometry();
-            const close = g && g.d <= CFG.DISARM_ON_DISCONNECT_NM;
-            if (close) { S.loc = 'off'; S.gs = 'off'; }
-            S.locPhase = null;
-            if (S.tgt.course !== null) S.tgt.course = Math.round(S.tgt.course) % 360;
-            S.gsVs = null; S.lnav = false; S.blCmd = undefined; S.op = null; S.apVals = null; S.apCmd = null; S.apThrottle = false; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
-            const r = origTurnOff.apply(this, arguments);
-            restoreValues(); writeDisplays();
-            log('AP disengaged' + (close ? ' near the runway: LOC/GS off' : ''));
+            // disconnect FIRST and always: nothing of ours may ever stand between the button and the AP going off
+            let r;
+            try { r = origTurnOff.apply(this, arguments); }
+            catch (e) { console.warn('[AP+] GeoFS turnOff failed, forcing AP off', e); try { this.on = false; } catch (e2) {} }
+            S.apOffT = performance.now(); S.wasOn = false;
+            try { apOffCleanup('AP disengaged'); } catch (e) { console.warn('[AP+] disengage cleanup', e); }
             return r;
         };
 
@@ -1432,7 +1450,8 @@
                 // every control the AP has written during this engagement keeps the AP's latest value
                 // (also in frames where its output did not change), controls it never writes stay untouched
                 if (!S.apVals) { S.apVals = {}; S.apValsT = performance.now(); S.apKeysLogged = false; }
-                for (const k in before) if (typeof c[k] === 'number' && c[k] !== before[k]) S.apVals[k] = c[k];
+                // trim is not overridden: your trim (and Trim Override) must keep working with the AP on
+                for (const k in before) if (typeof c[k] === 'number' && c[k] !== before[k] && !/trim/i.test(k)) S.apVals[k] = c[k];
                 if (!S.apKeysLogged && performance.now() - S.apValsT > 2000) {
                     S.apKeysLogged = true; log('AP writes:', Object.keys(S.apVals).join(', ') || '(nothing)');
                 }
@@ -2001,6 +2020,9 @@
     function tick() {
         hookAutopilot(); hookControls(); buildButtons(); bindInputs(); extendILSRange(); layoutButtons();
         const A = ap(); if (!A || !S.hooked) return;
+        // AP switched off without turnOff (GeoFS or another script cleared .on): clean up the same way
+        if (S.wasOn && !A.on) { S.wasOn = false; S.apOffT = performance.now(); apOffCleanup('AP went off (not via turnOff)'); }
+        if (A.on) S.wasOn = true;
 
         restoreValues();
         writeDisplays();
@@ -2053,5 +2075,5 @@
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
     S.ready = true;
-    log('loaded v1.9.5');
+    log('loaded v1.9.7');
 })();
