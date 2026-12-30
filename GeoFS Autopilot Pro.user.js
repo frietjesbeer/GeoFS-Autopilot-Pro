@@ -1,13 +1,21 @@
 // ==UserScript==
 // @name         GeoFS Autopilot Pro
 // @namespace    https://github.com/bpleeman
-// @version      1.9.7
+// @version      2.0.6
 // @description  Native GeoFS autopilot panel that is always visible and editable, LOC/GS buttons in the same UI style (LOC 30 NM, GS 15 NM within 8° of the runway axis), NAV button = flight-plan waypoints only, full joystick/throttle/pedal override while the AP is engaged. Values only change when you change them (or LOC/GS: heading and V/S).
 // @match        https://*.geo-fs.com/geofs.php*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
 // Changelog
+// v2.0.6: steering heading = track + slowly filtered nose offset (a yaw wobble no longer rolls the wings back and forth; HDG still flies the nose heading), turn-rate learning from the track, bank->aileron gain 1.2 -> 1.0, roll see-saw guard back on (min 75%)
+// v2.0.5: LOC turn-in is one smooth turn whose bank only grows (no easing off and rolling back in, full bank once through the centreline); LOC intercept follows a turn arc: firm straight intercept up to 45° when far off, then one turn onto the centreline (no slow creeping in); roll see-saw guard off; NAV hands over from the turn to leg tracking later
+// v2.0.4: fix 'geofs.autopilot[r] is not a function' when clicking ALT/FL; engaging with an unset speed/heading takes the present speed/heading (no more speed 0); turn-rate learning ignores impossible samples (pause etc.)
+// v2.0.3: mach with 3 decimals (M0.845), +/- in steps of 0.005
+// v2.0.2: direct-to an airport (ALT 0 in the flight plan) no longer sets the AP altitude to 0: ALT/SPD 0 from anything but your own panel input is ignored
+// v2.0.1: NAV/HOLD turns: aircraft that GeoFS turns slowly (A320neo ~0.5) may bank up to 30° so the turn stays as tight as a real 25° turn; calmer turn-rate learning; heading loop less aggressive (fewer roll see-saw softenings)
+// v2.0.0: HOLD pad (replaces BANK, HDG bank is always AUTO now): ICAO racetrack holds on the active/selected flight-plan waypoint or the present position - sector entries, standard-rate turns (max 25°), wind correction, ICAO leg times + outbound-time trim, ICAO max holding speed, exit at the fix to the next waypoint (logic after 'GeoFS Holding Pattern' by Nuffy, MIT). ALT / FL switch under the altitude selector (flight levels, QNH-corrected when GeoFS provides a QNH); flight-plan ALT 'FL350' understood by STEP
+// v1.9.8: Start via de GeoFS laadwachtrij (GFSQ v1)
 // v1.9.7: trim is never part of the AP override (S.apVals): the AP may still trim, but your trim (Trim Override) is not written over it after every controls update (fix from the Flight Controls session)
 // v1.9.6: AP disconnect always goes through first (nothing of the script can block it); an engage within 1.5 s after a disconnect is ignored (button firing twice); AP going off by other means is cleaned up too
 // v1.9.5: smooth step climbs: V/S builds up to +1000 fpm in ~30 s and eases off before the new level (no jump)
@@ -33,6 +41,40 @@
 // v1.7.5: LOC join damped (cross-track rate, 12 s look-ahead): overshoot after the turn-in roughly halved or less
 // v1.7.4: NAV lead-turn - next waypoint at max(0.8 NM, 15 s at ground speed) before the active one (+ behind-safety)
 
+
+/* GFSQ v1 — GeoFS load queue (identiek in elk script, niet aanpassen) */
+(function (name, prio, fn) {
+  var W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  var Q = W.__gfsQ;
+  if (!Q) {
+    Q = W.__gfsQ = { v: 1, items: [], done: [], started: false, running: false, gap: 800, t0: Date.now(), seq: 0 };
+    Q.emit = function (type, d) { try { W.dispatchEvent(new CustomEvent('gfsq', { detail: Object.assign({ type: type }, d || {}) })); } catch (e) {} };
+    Q.ready = function () { var g = W.geofs; return !!(g && g.aircraft && g.aircraft.instance && g.api && g.api.viewer); };
+    Q.next = function () {
+      if (Q.running || !Q.started) return;
+      if (!Q.items.length) { Q.emit('idle', { n: Q.done.length }); return; }
+      Q.items.sort(function (a, b) { return a.prio - b.prio || a.seq - b.seq; });
+      var it = Q.items.shift(), t = performance.now(), err = null;
+      Q.running = true;
+      try { it.fn(); } catch (e) { err = e; try { console.error('[GFSQ] ' + it.name + ' failed to start', e); } catch (x) {} }
+      var ms = Math.round(performance.now() - t);
+      Q.done.push({ name: it.name, prio: it.prio, ms: ms, ok: !err });
+      Q.emit('loaded', { name: it.name, ms: ms, ok: !err, i: Q.done.length, n: Q.done.length + Q.items.length });
+      setTimeout(function () { Q.running = false; Q.next(); }, Q.gap);
+    };
+    Q.add = function (n, p, f) {
+      Q.items.push({ name: n, prio: p, fn: f, seq: Q.seq++ });
+      Q.emit('queued', { name: n, prio: p });
+      Q.next();
+    };
+    (function wait() {
+      if (Q.ready() || Date.now() - Q.t0 > 90000) {
+        setTimeout(function () { Q.started = true; Q.emit('start', { n: Q.items.length }); Q.next(); }, 1500);
+      } else setTimeout(wait, 250);
+    })();
+  }
+  Q.add(name, prio, fn);
+})('GeoFS Autopilot Pro', 12, function () {
 (function () {
     'use strict';
 
@@ -49,7 +91,8 @@
         LOC_MIN_BANK: 10,          // during the turn the bank adapts between this and the max bank (wind, early/late start)
         LOC_LEAD_LAG_S: 6,         // extra lead for the autopilot's roll-in time (starts the turn a bit earlier)
         LOC_RESYNC_NM: 10,         // inside this distance LOC silently re-aligns itself if it stops converging
-        LOC_MAX_INTERCEPT: 35,     // max intercept angle
+        LOC_ARC_MARGIN: 1.4,       // intercept arc planned 40% wider than the turn radius (room for roll-in / wind)
+        LOC_MAX_INTERCEPT: 45,     // max intercept angle (also the heading a late turn-in ends on when still far off)
         LOC_MIN_JOIN_NM: 8,        // only keep the current heading if it meets the centreline at least this far before the ILS
         GS_RANGE_NM: 15,           // glideslope usable range ...
         GS_MAX_ANGLE: 8,           // ... when within this many degrees of the runway axis
@@ -117,13 +160,16 @@
         },
         SENS_PITCH_AIRCRAFT: {},   // per aircraft (name contains): V/S -> pitch loop x this instead of SENS_PITCH
         SENS_ROLL: 1.4,            // heading -> bank loop (all aircraft)
-        SENS_AILERON: 1.2,         // bank -> aileron loop (all aircraft)
+        SENS_AILERON: 1.0,         // bank -> aileron loop (all aircraft)
         SMOOTH_PITCH_RATE: 0,      // 0 = elevator not rate limited (limiting GeoFS's elevator loop made it unstable in tests)
         SMOOTH_ROLL_RATE: 0.8,     // ailerons move at most this much per second
         // see-saw guard (v1.7): only a real oscillation counts - at least GUARD_EXTREMES turning points within GUARD_WINDOW_S,
         // each swing >= GUARD_AMP x (the axis factor), period 0.5-3.3 s, and nothing changed (targets, engage, flaps,
         // gear) in the last GUARD_QUIET_S (half-periods 0.25-5 s). Then that axis is softened by GUARD_STEP (never below GUARD_FLOOR x its factor).
         GUARD: true,
+        GUARD_ROLL: true,          // roll see-saw guard on again (v2.0.6), but never below GUARD_FLOOR_ROLL
+        GUARD_FLOOR_ROLL: 0.75,
+        SLIP_FILTER_S: 12,        // nose-track offset filter for the steering heading (s)
         GUARD_AMP: 0.05,           // x sqrt(axis factor): a stronger axis may move more before it counts as see-saw
         GUARD_EXTREMES: 6,
         GUARD_WINDOW_S: 20,
@@ -197,7 +243,7 @@
         loggedNavaid: null, lastG: null
     };
     window.GEOFS_APPLUS = S;
-    S.version = '1.9.7';
+    S.version = '2.0.6';
     S.cfg = CFG;   // live tuning from the console: GEOFS_APPLUS.cfg.SENS_ELEV_AIRCRAFT['a380'] = 2 (takes effect next frame)
 
     // ------------------------------------------------------------ CSS
@@ -226,6 +272,19 @@
     #geofs-applus-pads .geofs-applus-pad:hover .geofs-applus-info { display: block; }
     #geofs-applus-pads .geofs-applus-pad .control-pad-label.applus-amber {
         background: rgba(255, 152, 0, .72) !important; color: #fff !important; }
+    #applus-hold-panel { position: absolute; right: 0; bottom: calc(100% + 10px); width: 190px; padding: 8px 10px; border-radius: 8px;
+        background: rgba(20, 24, 28, .92); color: #fff; font: 11px/14px Arial, sans-serif; z-index: 12; box-shadow: 0 4px 14px rgba(0,0,0,.45); }
+    #applus-hold-panel .hp-t { font-weight: bold; letter-spacing: 1.5px; margin-bottom: 6px; color: #5dff6a; }
+    #applus-hold-panel label { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 4px 0; }
+    #applus-hold-panel input, #applus-hold-panel select { width: 98px; box-sizing: border-box; background: rgba(255,255,255,.08); color: #fff;
+        border: 1px solid rgba(255,255,255,.25); border-radius: 4px; padding: 2px 4px; font: 11px Arial, sans-serif; }
+    #applus-hold-panel select option { background: #14181c; }
+    #applus-hold-panel .hp-seg a, #applus-hold-panel .hp-b a { display: inline-block; padding: 2px 9px; border-radius: 999px; cursor: pointer;
+        border: 1px solid rgba(255,255,255,.35); margin-left: 3px; user-select: none; }
+    #applus-hold-panel .hp-seg a.on { background: rgba(93,255,106,.85); color: #062; border-color: transparent; }
+    #applus-hold-panel .hp-b { display: flex; justify-content: flex-end; margin-top: 7px; }
+    #applus-hold-panel #hp-go { background: rgba(93,255,106,.85); color: #062; border-color: transparent; font-weight: bold; }
+    #applus-hold-panel #hp-msg { margin-top: 5px; color: #c9d3dc; font-size: 10px; }
     `;
     document.head.appendChild(style);
 
@@ -280,6 +339,16 @@
         if (typeof v.heading === 'number') return wrap360(v.heading);
         try { return wrap360(geofs.aircraft.instance.htg); } catch (e) { return null; }
     }
+    // heading for the steering loop: the ground track plus the slowly filtered nose-track offset. Steady state = the
+    // nose heading (wind included, HDG stays HDG), but the nose swinging left/right (yaw wobble after a thrust change,
+    // gusts) no longer makes the bank follow it -> no rolling back and forth
+    function steadyHeading() {
+        const ph = planeHeading();
+        if (ph === null || S.track === null || S.slip === undefined || S.slip === null) return ph;
+        if (!(S.gsKts > 60) || performance.now() - (S.trackT || 0) > 1000) return ph;
+        try { if (geofs.aircraft.instance.groundContact) return ph; } catch (e) {}
+        return wrap360(S.track + S.slip);
+    }
     function altFt() {
         const v = av();
         if (typeof v.altitude === 'number') return v.altitude;
@@ -289,7 +358,7 @@
         const n = Number(v);
         if (v === null || v === undefined || v === '' || !isFinite(n)) return null;
         if (field === 'course') return Math.round(wrap360(n) * 10) / 10;
-        if (field === 'speed') return n < 5 ? Math.round(n * 100) / 100 : Math.round(n);
+        if (field === 'speed') return n < 5 ? Math.round(n * 1000) / 1000 : Math.round(n);   // mach: 3 decimals
         return Math.round(n);
     }
     // ground speed + ground track from our own position (cancels wind and any heading-reference offset)
@@ -311,6 +380,12 @@
                         if (Math.abs(c) < 25) S.crab = S.crab + (c - S.crab) * 0.05;
                     }
                     S.lastHdgT = hdg;
+                    // nose-minus-track, slowly filtered: wind crab + steady sideslip stay in, a yaw wobble (dutch roll) does not
+                    if (hdg !== null && S.gsKts > 40) {
+                        const sl = angDiff(hdg, S.track), a = clamp(dtS / CFG.SLIP_FILTER_S, 0, 1);
+                        if (Math.abs(sl) < 30) S.slip = S.slip === undefined || S.slip === null ? sl : S.slip + (sl - S.slip) * a;
+                    }
+                    S.trackT = now;
                 }
             }
         }
@@ -366,7 +441,7 @@
 
     // ------------------------------------------------------------ UI: LOC / GS pads next to the panel
     // LOC / GS are clones of the native AUTOPILOT pad, so they get exactly the same pill shape and colours
-    const WANT = { loc: 'transp-pad', gs: 'transp-pad', step: 'transp-pad', bank: 'transp-pad' };
+    const WANT = { loc: 'transp-pad', gs: 'transp-pad', step: 'transp-pad', hold: 'transp-pad' };
         function makePad(native, key, text) {
         const p = native.cloneNode(true);             // markup + classes only, no GeoFS event handlers
         const cs = getComputedStyle(native);
@@ -407,15 +482,15 @@
         wrap.appendChild(makePad(native, 'loc', 'LOC'));
         wrap.appendChild(makePad(native, 'gs', 'GS'));
         wrap.appendChild(makePad(native, 'step', 'STEP'));
-        wrap.appendChild(makePad(native, 'bank', 'BANK'));
+        wrap.appendChild(makePad(native, 'hold', 'HOLD'));
         bar.appendChild(wrap);
         wrap.querySelector('[data-applus="loc"]').addEventListener('click', e => { e.stopPropagation(); toggleLOC(); });
         wrap.querySelector('[data-applus="gs"]').addEventListener('click', e => { e.stopPropagation(); toggleGS(); });
         wrap.querySelector('[data-applus="step"]').addEventListener('click', e => { e.stopPropagation(); setStep(!S.step); });
-        // BANK: click = next setting (AUTO > 10 > 15 > 20 > 25 > 30 > AUTO), right-click = previous
-        const bankPad = wrap.querySelector('[data-applus="bank"]');
-        bankPad.addEventListener('click', e => { e.stopPropagation(); cycleBank(1); });
-        bankPad.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); cycleBank(-1); });
+        // HOLD: click = enter / exit at the fix (again = cancel the exit), right-click = hold settings, shift+click = leave now
+        const holdPad = wrap.querySelector('[data-applus="hold"]');
+        holdPad.addEventListener('click', e => { e.stopPropagation(); if (e.shiftKey) holdLeaveNow(); else holdClick(); });
+        holdPad.addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); holdPanelToggle(); });
         ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'dblclick', 'mouseover', 'mouseout', 'pointerover', 'pointerout'].forEach(ev => wrap.addEventListener(ev, e => e.stopPropagation()));
         log('LOC / GS pads added');
     }
@@ -440,7 +515,7 @@
         wrap.style.left = left + 'px';
         wrap.style.top = top + 'px';
     }
-    const TIPS = { loc: '', gs: '', step: '', bank: '' };
+    const TIPS = { loc: '', gs: '', step: '', hold: '' };
     function setBtn(which, state, text, tip) {
         const b = document.querySelector(`.geofs-applus-pad[data-applus="${which}"]`);
         if (!b) return;
@@ -517,6 +592,7 @@
         if (S.loc !== 'off') { S.loc = 'off'; S.locPhase = null; log('LOC off'); return; }
         const g = ilsGeometry();
         if (!g) { flash('loc'); return; }
+        if (S.hold) holdCancel('LOC selected');
         S.lnav = false;
         if (locCanCapture(g)) captureLOC(g);
         else { S.loc = 'armed'; log('LOC armed'); }
@@ -530,6 +606,7 @@
     }
 
     // planned turn-in: bank, radius and turn rate follow from the ground speed (faster = wider, earlier)
+    function smooth01(x) { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); }
     function turnPlan(bankOverride) {
         const v = Math.max(60, groundSpeedKts()) * 0.514444;          // m/s
         let maxBank = 25, ratio = 1;
@@ -604,7 +681,7 @@
                     S.locPhase = 'hold'; S.locHold = Math.round(sel !== null && Math.abs(angDiff(sel, ph)) <= 5 ? wrap360(sel) : ph) % 360;
                     log('LOC: holding heading', S.locHold, 'until the turn-in point');
                 } else if (converging && Math.abs(ia) > 20 && ph !== null) {
-                    S.locPhase = 'turn'; S.locBank = null; S.locTurnHdg = ph;
+                    S.locPhase = 'turn'; S.locBank = null; S.locTurnHdg = ph; S.locTurnDir = 0;
                     log('LOC: captured late, turning onto the course now');
                 } else S.locPhase = 'track';
             }
@@ -613,7 +690,7 @@
                 log('LOC: heading would join too close to the runway, intercepting the centreline instead');
             }
             if (S.locPhase === 'hold' && (!closing || Math.abs(xtkM) <= turnLeadM(ia))) {
-                S.locPhase = 'turn'; S.locBank = null; S.locTurnHdg = ph !== null ? ph : S.locHold;
+                S.locPhase = 'turn'; S.locBank = null; S.locTurnHdg = ph !== null ? ph : S.locHold; S.locTurnDir = 0;
                 const P = turnPlan();
                 log('LOC: turning in,', Math.round(xtkM), 'm from the centreline, bank', Math.round(P.bank) + '°, radius', Math.round(P.R), 'm');
             }
@@ -631,31 +708,40 @@
             // damping: aim at the predicted error when it is smaller; if it would cross the centreline, just fly the
             // course (never steer the other way before crossing - that made it weave)
             const xtkUse = Math.sign(xtkPred) !== Math.sign(g.xtk) ? 0 : (Math.abs(xtkPred) < Math.abs(g.xtk) ? xtkPred : g.xtk);
-            const corr = clamp(xtkUse * CFG.LOC_K, -CFG.LOC_MAX_INTERCEPT, CFG.LOC_MAX_INTERCEPT);
+            // intercept angle: far off it flies a firm, straight intercept (up to LOC_MAX_INTERCEPT) and only turns in
+            // where a normal turn rolls out on the centreline (arc law), close in the damped linear law takes over
+            const xM = Math.abs(g.xtk) * 1852;
+            const Rp = turnPlan(Math.min(25, turnPlan().maxBank)).R * CFG.LOC_ARC_MARGIN;
+            const thArc = deg(Math.acos(1 - Math.min(1, xM / Rp))) * smooth01((xM - 150) / 350);
+            const thLin = Math.abs(xtkUse) * CFG.LOC_K;
+            const corr = Math.sign(g.xtk) * clamp(Math.max(thLin, thArc), 0, CFG.LOC_MAX_INTERCEPT);
             const trackHdg = wrap360(g.ils.course + corr + S.crab);     // fly the track, not the heading (wind)
             let hdg;
             if (rollOut) hdg = wrap360(sel !== null ? sel : ph);
             else if (S.locPhase === 'hold') hdg = S.locHold;
             else if (S.locPhase === 'turn') {
-                // a steady, constant-bank turn: the commanded heading walks towards the centreline at the planned rate
-                // bank adapts: gentle when there is room, steeper (up to the aircraft's max) when the centreline is close
+                // one smooth, constant-bank turn: the heading command always points the way the turn goes (never back
+                // through wings level), the bank limit itself adapts slowly: gentle with room, steeper when it gets tight
                 let P = turnPlan();
-                const th = Math.abs(angDiff(g.ils.course, trk === null ? S.locTurnHdg : trk));
+                const th = Math.abs(angDiff(g.ils.course, trk === null ? (ph || 0) : trk));
                 if (th > 2) {
                     const rReq = Math.abs(xtkM) / (1 - Math.cos(rad(Math.min(th, 180)))) - P.v * 2;
-                    const bankReq = deg(Math.atan(P.v * P.v / (9.81 * Math.max(rReq, 200))));
-                    if (th > 15) P = turnPlan(Math.max(CFG.LOC_MIN_BANK, bankReq));   // wind / early start -> looser, late -> tighter
+                    const bankReq = deg(Math.atan(P.v * P.v / (9.81 * turnK() * Math.max(rReq, 200))));
+                    const away = S.xtkRate && Math.sign(S.xtkRate) === Math.sign(g.xtk) && Math.abs(g.xtk) * 1852 > 50;   // through the centreline
+                    if (away) P = turnPlan(CFG.MAX_BANK_DEG);
+                    else if (th > 15) P = turnPlan(Math.max(CFG.LOC_MIN_BANK, bankReq));   // wind / early start -> looser, late -> tighter
                     else if (bankReq > P.bank) P = turnPlan(bankReq);
-                    S.locBank = P.bank;
-                } else if (S.locBank) P = turnPlan(S.locBank);
-                const finalHdg = wrap360(g.ils.course + S.crab + clamp(xtkUse * CFG.LOC_K, -5, 5));
-                const rem = angDiff(finalHdg, S.locTurnHdg);
-                if (Math.abs(rem) < 3) { S.locPhase = 'track'; hdg = trackHdg; log('LOC: on course,', Math.round(xtkM), 'm from the centreline'); }
-                else {
-                    S.locTurnHdg = wrap360(S.locTurnHdg + Math.sign(rem) * Math.min(Math.abs(rem), P.rate * dt));
-                    const left = angDiff(finalHdg, S.locTurnHdg);
-                    hdg = wrap360(S.locTurnHdg + Math.sign(left) * Math.min(Math.abs(left), P.lead));
+                    // the bank only ever grows during the turn: no easing off halfway and rolling back in
+                    S.locBank = S.locBank ? Math.max(S.locBank, P.bank) : P.bank;
                 }
+                S.locTurnBank = clamp(S.locBank || P.bank, CFG.LOC_MIN_BANK, CFG.MAX_BANK_DEG);
+                // the turn ends on an intercept heading that still fits the distance to the centreline (far off: up to
+                // LOC_MAX_INTERCEPT, so it gets onto the centreline quickly instead of creeping in)
+                const finalHdg = trackHdg;
+                if (!S.locTurnDir) S.locTurnDir = Math.sign(angDiff(finalHdg, ph !== null ? ph : finalHdg)) || 1;
+                let rem = wrap360(S.locTurnDir * (finalHdg - (ph !== null ? ph : finalHdg))); if (rem > 345) rem -= 360;
+                if (rem < 3) { S.locPhase = 'track'; S.locTurnBank = null; hdg = trackHdg; log('LOC: on course,', Math.round(xtkM), 'm from the centreline'); }
+                else hdg = rem > 60 ? wrap360(ph + S.locTurnDir * 60) : finalHdg;
             } else {
                 hdg = trackHdg;
 
@@ -784,8 +870,9 @@
         }
         // distance still to go ALONG the leg (so a waypoint passed abeam counts as passed, wherever you are sideways)
         const toGo = leg ? leg.remain : d;
-        const inLead = toGo < lead;
-        const behind = CFG.LNAV_BEHIND_SAFETY && !!leg && leg.remain < 0;
+        let inLead = toGo < lead;
+        let behind = CFG.LNAV_BEHIND_SAFETY && !!leg && leg.remain < 0;
+        if (S.hold && S.hold.fixIdx === S.lnavIdx) { inLead = false; behind = false; }   // the holding fix is flown over, never cut
         if (!isLast && (inLead || behind)) {                                       // only forwards; the last one keeps being flown to
             S.lnavIdx++;
             S.lnavFromIdx = S.lnavIdx - 1;                                         // next leg starts at the waypoint just reached
@@ -799,7 +886,7 @@
         // cross-track tracking takes over once the turn is nearly done
         if (S.lnavTurning && leg) {
             const t0 = S.track !== null ? S.track : planeHeading();
-            if (t0 === null || Math.abs(angDiff(leg.crs, t0)) < 12 || performance.now() - (S.lnavSeqT || 0) > 90000) S.lnavTurning = false;
+            if (t0 === null || Math.abs(angDiff(leg.crs, t0)) < 6 || performance.now() - (S.lnavSeqT || 0) > 90000) S.lnavTurning = false;
         }
         if (S.lnavTurning && leg) track = leg.crs;
         else if (CFG.LNAV_LEG_TRACKING && leg && !(isLast && toGo < lead)) {
@@ -865,7 +952,7 @@
         const a = av(), alt = altFt() || 0;
         const kias = Number(a.kias), ktas = Number(a.ktas);
         const ratio = kias > 50 && ktas > 50 ? ktas / kias : 1 + alt / 1000 * 0.02;   // TAS per IAS right now
-        return toMach ? Math.round(v * ratio / soundKts(alt) * 100) / 100 : Math.round(v * soundKts(alt) / ratio);
+        return toMach ? Math.round(v * ratio / soundKts(alt) * 1000) / 1000 : Math.round(v * soundKts(alt) / ratio);
     }
     function checkSpeedMode(A) {
         const m = A.speedMode || 'knots';
@@ -891,7 +978,7 @@
         Object.keys(FIELDS).forEach(f => {
             const t = S.tgt[f];
             if (t === null) return;
-            if (f === 'course' && (S.loc === 'captured' || S.lnav)) return;   // LOC / NAV write the exact value themselves
+            if (f === 'course' && (S.loc === 'captured' || S.lnav || holdSteering())) return;   // LOC / NAV / HOLD write the exact value themselves
             if (f === 'verticalSpeed' && S.gs === 'captured') return;   // GS idem
             if (Number(A.values[f]) !== t || A.values[f] === null) A.values[f] = t;
         });
@@ -904,9 +991,9 @@
     }
     function fmt(field, v) {
         if (field === 'course') return String(Math.round(wrap360(v)) % 360).padStart(3, '0');
-        if (field === 'altitude') return String(Math.max(0, Math.round(v))).padStart(5, '0');
+        if (field === 'altitude') return S.altMode === 'fl' ? String(Math.max(0, ftToFl(v))).padStart(3, '0') : String(Math.max(0, Math.round(v))).padStart(5, '0');
         if (field === 'verticalSpeed') { const r = Math.round(v / 10) * 10; return (r < 0 ? '-' : '') + String(Math.abs(r)).padStart(4, '0'); }
-        if (field === 'speed' && v < 5) return v.toFixed(2);
+        if (field === 'speed' && v < 5) return v.toFixed(3);
         return String(Math.round(v));
     }
     function writeDisplays() {
@@ -918,6 +1005,73 @@
             inp.value = s;
         });
     }
+    // ---- ALT / FL switch under the altitude selector (like KTS / M. and HDG / NAV)
+    // FL = pressure altitude (1013.25 hPa) / 100. With a QNH known in GeoFS the true altitude differs ~27 ft per hPa.
+    function qnhHpa() {
+        try {
+            const w = window.geofs && geofs.weather;
+            const c = w && [w.qnh, w.QNH, w.pressure, w.seaLevelPressure, w.currentWeather && w.currentWeather.pressure, w.definition && w.definition.pressure];
+            for (const v of (c || [])) { const n = Number(v); if (n > 940 && n < 1060) return n; }
+        } catch (e) {}
+        return 1013.25;
+    }
+    const qnhCorrFt = () => (qnhHpa() - 1013.25) * 27.3;
+    const ftToFl = ft => Math.round((Number(ft) - qnhCorrFt()) / 100);
+    const flToFt = fl => Math.round(Number(fl) * 100 + qnhCorrFt());
+    function altModeLoad() { if (S.altMode === undefined) { S.altMode = 'alt'; try { if (localStorage.getItem('applus_altmode') === 'fl') S.altMode = 'fl'; } catch (e) {} } return S.altMode; }
+    function setAltMode(m) {
+        S.altMode = m === 'fl' ? 'fl' : 'alt';
+        try { localStorage.setItem('applus_altmode', S.altMode); } catch (e) {}
+        const sw = $('.applus-alt-mode');
+        if (sw) { sw.querySelector('.switchLeft').classList.toggle('green-pad', S.altMode === 'alt'); sw.querySelector('.switchRight').classList.toggle('green-pad', S.altMode === 'fl'); }
+        const inp = inputFor('altitude');
+        if (inp) { inp.setAttribute('maxlength', S.altMode === 'fl' ? '3' : '5'); inp.value = ''; }
+        writeDisplays();
+        log('altitude selector in', S.altMode === 'fl' ? 'flight levels (QNH ' + qnhHpa().toFixed(0) + ')' : 'feet');
+    }
+    function stepAlt(dirSign) {          // FL mode: +/- one flight level of 10 (1000 ft), always onto a round FL
+        const cur = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
+        const fl = ftToFl(cur), nfl = Math.max(0, dirSign > 0 ? Math.floor(fl / 10 + 1e-6) * 10 + 10 : Math.ceil(fl / 10 - 1e-6) * 10 - 10);
+        record('altitude', flToFt(nfl));
+        const A = ap(); if (A && A.values) A.values.altitude = S.tgt.altitude;
+        writeDisplays();
+    }
+    function machInput3() {
+        const m = $('.geofs-autopilot-bar .geofs-autopilot-mach');
+        if (!m || m.__applus3) return;
+        m.__applus3 = true;
+        m.setAttribute('decimals', '3'); m.setAttribute('step', '0.005'); m.setAttribute('maxlength', '5');
+    }
+    function buildAltSwitch() {
+        machInput3();
+        const bar = $('.geofs-autopilot-bar'); if (!bar || $('.applus-alt-mode')) return;
+        const inp = bar.querySelector('.geofs-autopilot-altitude'); if (!inp) return;
+        const ctl = inp.closest('.geofs-autopilot-control'); if (!ctl) return;
+        const lab = Array.from(ctl.querySelectorAll('span')).find(e => !e.className && /altitude/i.test(e.textContent || ''));
+        const sw = document.createElement('span');
+        sw.className = 'geofs-autopilot-switch applus-alt-mode';
+        // data-method: GeoFS's own switch handler calls geofs.autopilot[data-method] for every switch link (no-op here)
+        sw.innerHTML = '<a class="switchLeft" data-method="applusNoop">ALT</a><a class="switchRight" data-method="applusNoop">FL</a>';
+        try { const A0 = ap(); if (A0 && typeof A0.applusNoop !== 'function') A0.applusNoop = function () {}; } catch (e) {}
+        if (lab) lab.replaceWith(sw); else ctl.appendChild(sw);
+        sw.querySelector('.switchLeft').addEventListener('click', e => { e.stopPropagation(); e.preventDefault(); setAltMode('alt'); });
+        sw.querySelector('.switchRight').addEventListener('click', e => { e.stopPropagation(); e.preventDefault(); setAltMode('fl'); });
+        ['mousedown', 'pointerdown', 'mouseup', 'dblclick'].forEach(ev => sw.addEventListener(ev, e => e.stopPropagation()));
+        // FL mode: GeoFS's own +/- and mouse wheel would step in feet - take them over
+        const own = e => S.altMode === 'fl' && e.target && e.target.closest && e.target.closest('.numberUp,.numberDown');
+        ['mousedown', 'pointerdown', 'mouseup', 'pointerup', 'touchstart'].forEach(ev => ctl.addEventListener(ev, e => { if (own(e)) { e.stopImmediatePropagation(); e.preventDefault(); } }, true));
+        ctl.addEventListener('click', e => {
+            const b = own(e); if (!b) return;
+            e.stopImmediatePropagation(); e.preventDefault(); S.userPanelT = performance.now();
+            stepAlt(b.classList.contains('numberUp') ? 1 : -1);
+        }, true);
+        inp.addEventListener('wheel', e => {
+            if (S.altMode !== 'fl') return;
+            e.stopImmediatePropagation(); e.preventDefault(); S.userPanelT = performance.now();
+            stepAlt(e.deltaY < 0 ? 1 : -1);
+        }, { capture: true, passive: false });
+        altModeLoad(); setAltMode(S.altMode);
+    }
     function bindInputs() {
         const bar = $('.geofs-autopilot-bar');
         if (!bar || bar.__applusBound) return;
@@ -926,12 +1080,15 @@
             const n = norm(field, inp.value);
             if (n === null) return;
             if (field === 'course' && S.loc === 'captured') return;
+            if (field === 'course' && S.hold) holdCancel('heading selected by hand');
             if (field === 'course' && S.lnav) { S.lnav = false; log('NAV off: heading selected by hand'); }
             if (field === 'verticalSpeed' && S.gs === 'captured') return;
             if (field === 'verticalSpeed' && S.step) { writeDisplays(); return; }   // STEP: V/S locked at +STEP_CLIMB_VS
             if (norm(field, fmt(field, S.tgt[field] === null ? NaN : S.tgt[field])) === n) return;
-            record(field, n);
-            const A = ap(); if (A && A.values) A.values[field] = n;
+            const v = field === 'altitude' && S.altMode === 'fl' && n < 1000 ? flToFt(n) : n;   // FL mode: typed value is a flight level
+            record(field, v);
+            const A = ap(); if (A && A.values) A.values[field] = S.tgt[field];
+            if (field === 'altitude') writeDisplays();
         }, 0);
         const all = [['speed', '.geofs-autopilot-knots'], ['speed', '.geofs-autopilot-mach'], ['course', '.geofs-autopilot-course'],
                      ['altitude', '.geofs-autopilot-altitude'], ['verticalSpeed', '.geofs-autopilot-verticalSpeed']];
@@ -1004,6 +1161,7 @@
         S.locPhase = null;
         if (S.tgt.course !== null) S.tgt.course = Math.round(S.tgt.course) % 360;
         S.gsVs = null; S.lnav = false; S.blCmd = undefined; S.op = null; S.apVals = null; S.apCmd = null; S.apThrottle = false; resetGuard(); S.vsCmd = null; S.lastVsT = 0;
+        if (S.hold) holdCancel('autopilot off');
         try { restoreValues(); writeDisplays(); } catch (e) {}
         log(why + (close ? ' near the runway: LOC/GS off' : ''));
     }
@@ -1121,7 +1279,7 @@
         const key = idx + '|' + wp.lat + '|' + wp.lon;
         if (S.stepDone === key) return;
         S.stepDone = key;
-        const alt = fpNum(wp.alt);
+        const alt = /^\s*FL/i.test(String(wp.alt || '')) && fpNum(wp.alt) !== null ? flToFt(fpNum(wp.alt)) : fpNum(wp.alt);   // "FL350" = flight level
         if (alt === null || alt <= 0) return;
         const A = ap(); if (!A || !A.values) return;
         const curT = S.tgt.altitude !== null ? S.tgt.altitude : (altFt() || 0);
@@ -1153,7 +1311,7 @@
         const n = Number(v); if (!isFinite(n)) return false;
         const key = f === 'altitude' ? 'alt' : f === 'speed' ? 'spd' : null;
         if (!key) return false;
-        return fpWaypoints().some(w => { const x = fpNum(w[key]); return x !== null && x > 0 && Math.abs(x - n) < (n < 5 ? 0.005 : 0.5); });
+        return fpWaypoints().some(w => { const x = fpNum(w[key]); return x !== null && x > 0 && Math.abs(x - n) < (n < 5 ? 0.0005 : 0.5); });
     }
     // a setter call is the flight plan applying a waypoint's values when it comes right after the active waypoint
     // changed (GeoFS's own or our NAV sequencing) and you did not just touch the AP panel
@@ -1174,22 +1332,12 @@
     // gains) can bank far past what the aircraft should. GeoFS only ever gets a heading error that keeps the bank
     // within the limit; the limit adapts to the measured bank, so it works whatever GeoFS's own gains are.
     // BANK selector (like Boeing's bank angle knob): AUTO or a fixed max bank for HDG turns. NAV and LOC stay automatic.
-    const BANK_STEPS = [0, 10, 15, 20, 25, 30];                       // 0 = AUTO
-    function bankSel() {
-        if (S.bankSel === undefined) { S.bankSel = 0; try { const v = Number(localStorage.getItem('applus_bank')); if (BANK_STEPS.indexOf(v) >= 0) S.bankSel = v; } catch (e) {} }
-        return S.bankSel;
-    }
-    function cycleBank(dir) {
-        const i = BANK_STEPS.indexOf(bankSel());
-        S.bankSel = BANK_STEPS[(i + dir + BANK_STEPS.length) % BANK_STEPS.length];
-        try { localStorage.setItem('applus_bank', String(S.bankSel)); } catch (e) {}
-        log('BANK', S.bankSel ? 'max ' + S.bankSel + '° in HDG' : 'AUTO');
-    }
+    function bankSel() { return 0; }   // BANK pad removed (v2.0.0): always AUTO
     function bankLimitDeg(A) {
         const d = (A && A.definition) || {};
         const m = Number(d.maxBankAngle) > 0 ? Number(d.maxBankAngle) : 25;
-        if (S.loc !== 'off') return Math.min(m, CFG.MAX_BANK_DEG);
-        if (!S.lnav && bankSel() > 0) return Math.min(m, bankSel());   // HDG with a selected bank
+        if (S.loc !== 'off') return Math.min(m, CFG.MAX_BANK_DEG, S.loc === 'captured' && S.locPhase === 'turn' && S.locTurnBank ? S.locTurnBank : 99);
+        if (holdSteering()) return Math.min(m, CFG.MAX_BANK_DEG, navBankDeg());   // HOLD: standard-rate turns, max 25°
         if (S.lnav) return Math.min(m, CFG.MAX_BANK_DEG, navBankDeg());      // NAV: the bank its turns are planned with
         return Math.min(m, turnBankDeg());
     }
@@ -1206,7 +1354,8 @@
         return k > 0 ? clamp(k, 0.3, 1.5) : 1;
     }
     function learnTurnK(dt) {
-        const now = performance.now(), ph = planeHeading(), bank = Math.abs(Number(av().aroll) || 0);
+        const now = performance.now(), bank = Math.abs(Number(av().aroll) || 0);
+        const ph = S.track !== null && performance.now() - (S.trackT || 0) < 1000 ? S.track : planeHeading();   // the track = the real turn (no sideslip)
         if (ph === null) return;
         if (!S.tkS || now - S.tkS.t > 3000) { S.tkS = { t: now, h: ph, b: bank, n: 0, bs: 0 }; return; }
         S.tkS.n++; S.tkS.bs += bank;
@@ -1218,15 +1367,22 @@
         if (!steady) return;
         const phys = deg(9.81 * Math.tan(rad(bAvg)) / tasMs());
         if (!(phys > 0.2)) return;
+        try { if (geofs.pause) return; } catch (e) {}
+        if (rate / phys < 0.25 || rate / phys > 1.8) return;               // impossible sample (pause, glitch, sideslip burst)
         const name = acName() || '?', k0 = turnK();
-        const k = clamp(k0 + (rate / phys - k0) * 0.4, 0.3, 1.5);        // settles within one or two turns
+        const k = clamp(k0 + (rate / phys - k0) * 0.2, 0.3, 1.5);        // settles over a few turns (single samples are noisy)
         S.turnK[name] = Math.round(k * 1000) / 1000;
         if (Math.abs(k - k0) > 0.05 || !S.tkLogged) { S.tkLogged = true; log('turn rate factor', name + ':', k.toFixed(2), '(' + rate.toFixed(2) + '°/s at', bAvg.toFixed(0) + '° bank)'); }
         S.tkSaveT = S.tkSaveT || 0;
         if (now - S.tkSaveT > 10000) { S.tkSaveT = now; try { localStorage.setItem('applus_turnk', JSON.stringify(S.turnK)); } catch (e) {} }
     }
     // bank for a turn at TURN_RATE_DEG_S at the present speed (corrected for how fast GeoFS really turns this aircraft)
-    function navBankDeg() { return turnBankDeg(CFG.NAV_TURN_RATE_DEG_S, CFG.NAV_TURN_BANK); }
+    // NAV/HOLD: an FMS turns at ~25°; an aircraft that GeoFS turns slower (turn rate factor < 1) may bank more (max
+    // MAX_BANK_DEG) so the turn on the ground stays as tight as a real 25° turn
+    function navBankDeg() {
+        const cap = clamp(deg(Math.atan(Math.tan(rad(CFG.NAV_TURN_BANK)) / turnK())), CFG.NAV_TURN_BANK, CFG.MAX_BANK_DEG);
+        return turnBankDeg(CFG.NAV_TURN_RATE_DEG_S, cap);
+    }
     function turnBankDeg(rateDeg, cap) {
         const v = tasMs();
         const b = deg(Math.atan(v * rad(rateDeg || CFG.TURN_RATE_DEG_S) / (9.81 * turnK())));
@@ -1246,7 +1402,7 @@
         let ratio = 2; try { const r0 = Number(geofs.autopilot.definition.targetBankAngleRatio); if (r0 > 0) ratio = r0; } catch (e) {}
         const g = (S.blGain && S.blGain[acName() || '?']) || ratio;
         const tauNat = tasMs() / (9.81 * turnK() * Math.max(0.3, g));
-        return clamp(tauNat / CFG.TURN_SETTLE_S, 1, 4);
+        return clamp(tauNat / CFG.TURN_SETTLE_S, 1, 3);
     }
     function bankLimitedCourse(A, target) {
         const t = Number(target), ph = planeHeading();
@@ -1270,13 +1426,13 @@
         // slow safety net in case GeoFS gives more bank than its ratio says: steadily too steep -> feed less (never fast)
         S.blOverT = bank > S.blLim + 1.5 && rr < 1 ? (S.blOverT || 0) + dt : 0;
         if (S.blOverT > 2) S.blGain[name] = Math.min(ratio * 3, S.blGain[name] * (1 + 0.15 * dt));
-        const err = angDiff(t, ph);
+        const err = angDiff(t, steadyHeading() ?? ph);
         // GeoFS rolls out proportionally (bank = ratio x heading error). On a slow-turning aircraft that roll-out takes
         // ~25 s and it drifts wide; feeding a larger error makes it settle in ~TURN_SETTLE_S (LOC's turn plan accounts for it).
         const G = hdgLoopGain();
         const want = clamp(err * G, -S.blE, S.blE);                  // heading error that gives at most the limit
         // roll-in: the fed error (= bank) may only grow ROLL_RATE_DEG_S per second; shrinking (roll-out) is immediate
-        const maxStep = (S.lnav ? CFG.NAV_ROLL_RATE_DEG_S : CFG.ROLL_RATE_DEG_S) / Math.max(0.5, S.blGain[name]) * dt;
+        const maxStep = (S.lnav || holdSteering() ? CFG.NAV_ROLL_RATE_DEG_S : CFG.ROLL_RATE_DEG_S) / Math.max(0.5, S.blGain[name]) * dt;
         // on engage: start from the bank the aircraft already has, so a turn in progress isn't rolled out first
         if (S.blCmd === undefined) S.blCmd = Math.sign(want) * Math.min(Math.abs(want), bank / Math.max(0.5, S.blGain[name]));
         let cmd = S.loc !== 'off' ? want : S.blCmd;
@@ -1291,6 +1447,382 @@
         return wrap360(ph + cmd);
     }
 
+
+    // ============================================================ HOLD (v2.0.0)
+    // ICAO racetrack hold on a flight-plan waypoint or the present position: sector entries (direct / teardrop /
+    // parallel), standard-rate turns (max 25°), wind-corrected legs, 1 min up to FL140 and 1.5 min above (or a set time /
+    // NM leg), outbound time trimmed from the measured inbound time, ICAO max holding speed, leave at the fix to the
+    // next waypoint. The hold logic follows "GeoFS Holding Pattern" by Nuffy (MIT licence, github.com/nafeesnazzim/
+    // geofs-holding-pattern), rebuilt on Autopilot Pro's own NAV and turn control. Magnetic variation: NOAA WMM2025.
+    const WMM = { epoch: 2025.0, c: [-29351.8,0,12,0,-1410.8,4545.4,9.7,-21.5,-2556.6,0,-11.6,0,2951.1,-3133.6,-5.2,-27.7,1649.3,-815.1,-8,-12.1,1361,0,-1.3,0,-2404.1,-56.6,-4.2,4,1243.8,237.5,0.4,-0.3,453.6,-549.5,-15.6,-4.1,895,0,-1.6,0,799.5,278.6,-2.4,-1.1,55.7,-133.9,-6,4.1,-281.1,212,5.6,1.6,12.1,-375.6,-7,-4.4,-233.2,0,0.6,0,368.9,45.4,1.4,-0.5,187.2,220.2,0,2.2,-138.7,-122.9,0.6,0.4,-142,43,2.2,1.7,20.9,106.1,0.9,1.9,64.4,0,-0.2,0,63.8,-18.4,-0.4,0.3,76.9,16.8,0.9,-1.6,-115.7,48.8,1.2,-0.4,-40.9,-59.8,-0.9,0.9,14.9,10.9,0.3,0.7,-60.7,72.7,0.9,0.9,79.5,0,-0,0,-77,-48.9,-0.1,0.6,-8.8,-14.4,-0.1,0.5,59.3,-1,0.5,-0.8,15.8,23.4,-0.1,0,2.5,-7.4,-0.8,-1,-11.1,-25.1,-0.8,0.6,14.2,-2.3,0.8,-0.2,23.2,0,-0.1,0,10.8,7.1,0.2,-0.2,-17.5,-12.6,0,0.5,2,11.4,0.5,-0.4,-21.7,-9.7,-0.1,0.4,16.9,12.7,0.3,-0.5,15,0.7,0.2,-0.6,-16.8,-5.2,-0,0.3,0.9,3.9,0.2,0.2,4.6,0,-0,0,7.8,-24.8,-0.1,-0.3,3,12.2,0.1,0.3,-0.2,8.3,0.3,-0.3,-2.5,-3.3,-0.3,0.3,-13.1,-5.2,0,0.2,2.4,7.2,0.3,-0.1,8.6,-0.6,-0.1,-0.2,-8.7,0.8,0.1,0.4,-12.9,10,-0.1,0.1,-1.3,0,0.1,0,-6.4,3.3,0,0,0.2,0,0.1,-0,2,2.4,0.1,-0.2,-1,5.3,-0,0.1,-0.6,-9.1,-0.3,-0.1,-0.9,0.4,0,0.1,1.5,-4.2,-0.1,0,0.9,-3.8,-0.1,-0.1,-2.7,0.9,-0,0.2,-3.9,-9.1,-0,-0,2.9,0,0,0,-1.5,0,-0,-0,-2.5,2.9,0,0.1,2.4,-0.6,0,-0,-0.6,0.2,0,0.1,-0.1,0.5,-0.1,-0,-0.6,-0.3,0,-0,-0.1,-1.2,-0,0.1,1.1,-1.7,-0.1,-0,-1,-2.9,-0.1,0,-0.2,-1.8,-0.1,0,2.6,-2.3,-0.1,0,-2,0,0,0,-0.2,-1.3,0,-0,0.3,0.7,-0,0,1.2,1,-0,-0.1,-1.3,-1.4,-0,0.1,0.6,-0,-0,-0,0.6,0.6,0.1,-0,0.5,-0.1,-0,-0,-0.1,0.8,0,0,-0.4,0.1,0,-0,-0.2,-1,-0.1,-0,-1.3,0.1,-0,0,-0.7,0.2,-0.1,-0.1] };
+    function magVar(latDeg, lonDeg, altKm, year) {
+        const D2R = Math.PI / 180, R2D = 180 / Math.PI;
+        const N = 12, a = 6371.2, A = 6378.137, fl = 1 / 298.257223563, e2 = fl * (2 - fl), dt = year - WMM.epoch;
+        const phi = latDeg * D2R, lam = lonDeg * D2R;
+        const Rc = A / Math.sqrt(1 - e2 * Math.sin(phi) ** 2);
+        const p = (Rc + altKm) * Math.cos(phi), z = (Rc * (1 - e2) + altKm) * Math.sin(phi);
+        const r = Math.hypot(p, z), phis = Math.asin(z / r), x = Math.sin(phis), cx = Math.cos(phis);
+        const P = [], dP = [];
+        for (let n = 0; n <= N; n++) { P.push(new Array(N + 1).fill(0)); dP.push(new Array(N + 1).fill(0)); }
+        P[0][0] = 1;
+        for (let n = 1; n <= N; n++) for (let m = 0; m <= n; m++) {
+            if (n === m) {
+                const k = n === 1 ? 1 : Math.sqrt((2 * n - 1) / (2 * n));
+                P[n][m] = k * cx * P[n - 1][m - 1]; dP[n][m] = k * (cx * dP[n - 1][m - 1] + x * P[n - 1][m - 1]);
+            } else {
+                const k1 = (2 * n - 1) / Math.sqrt(n * n - m * m), k2 = n - 2 >= m ? Math.sqrt(((n - 1) * (n - 1) - m * m) / (n * n - m * m)) : 0;
+                P[n][m] = k1 * x * P[n - 1][m] - (k2 ? k2 * P[n - 2][m] : 0);
+                dP[n][m] = k1 * (x * dP[n - 1][m] - cx * P[n - 1][m]) - (k2 ? k2 * dP[n - 2][m] : 0);
+            }
+        }
+        let Bx = 0, By = 0, Bz = 0, i = 0;
+        for (let n = 1; n <= N; n++) {
+            const ar = Math.pow(a / r, n + 2);
+            for (let m = 0; m <= n; m++, i++) {
+                const g = WMM.c[i * 4] + dt * WMM.c[i * 4 + 2], h = WMM.c[i * 4 + 1] + dt * WMM.c[i * 4 + 3];
+                const cm = Math.cos(m * lam), sm = Math.sin(m * lam);
+                Bx += ar * (g * cm + h * sm) * dP[n][m]; By += ar * m * (g * sm - h * cm) * P[n][m]; Bz -= (n + 1) * ar * (g * cm + h * sm) * P[n][m];
+            }
+        }
+        if (Math.abs(cx) > 1e-10) By /= cx;
+        const psi = phis - phi;
+        return Math.atan2(By, Bx * Math.cos(psi) - Bz * Math.sin(psi)) * R2D;
+    }
+    function varAt(lat, lon) {
+        try {
+            const d = new Date(), y = d.getUTCFullYear(), s0 = Date.UTC(y, 0, 1);
+            const v = magVar(lat, lon, (altFt() || 0) * 0.0003048, y + (d.getTime() - s0) / (Date.UTC(y + 1, 0, 1) - s0));
+            return isFinite(v) ? v : 0;
+        } catch (e) { return 0; }
+    }
+    const HOLD_PH = { APPROACH: 'ARM', TURN_OUT: 'TURN', OUTBOUND: 'OUT', TURN_IN: 'TURN', INBOUND: 'IN',
+                      TD_TURN: 'ENTRY', TD_OUT: 'ENTRY', PAR_TURN: 'ENTRY', PAR_OUT: 'ENTRY' };
+    function holdMaxSpeed(alt) { return alt <= 14000 ? 230 : alt <= 20000 ? 240 : alt <= 34000 ? 265 : null; }   // ICAO, kts (above: M0.83)
+    const holdLegAuto = alt => alt > 14000 ? 90 : 60;
+    function holdSteering() { return !!(S.hold && S.hold.phase !== 'APPROACH' || (S.hold && S.hold.phase === 'APPROACH' && !S.hold.viaNav)); }
+    function holdEntry(arrTrack, ic, dir) {       // right-hand: direct 290..110, teardrop 110..180, parallel 180..290 (mirrored for left)
+        const th = wrap360(dir > 0 ? arrTrack - ic : ic - arrTrack);
+        return th <= 110 || th >= 290 ? 'DIRECT' : th <= 180 ? 'TEARDROP' : 'PARALLEL';
+    }
+    function holdCfg() {
+        if (!S.holdCfg) { S.holdCfg = { fix: 'auto', crs: '', dir: 1, leg: '' }; try { Object.assign(S.holdCfg, JSON.parse(localStorage.getItem('applus_hold') || '{}')); S.holdCfg.fix = 'auto'; S.holdCfg.crs = ''; } catch (e) {} }
+        return S.holdCfg;
+    }
+    // which fix: the one picked in the settings, else the active NAV waypoint, else the waypoint selected in the flight plan
+    function holdDefaultFix() {
+        const wps = fpWaypoints(), cfg = holdCfg(), me = ownPos();
+        if (cfg.fix === 'ppos' || !wps.length) return me ? { ppos: true, ident: 'PPOS', lat: me.lat, lon: me.lon, idx: null } : null;
+        let i = cfg.fix !== 'auto' && wps[+cfg.fix] ? +cfg.fix : null;
+        if (i === null && S.lnav) i = Math.min(S.lnavIdx, wps.length - 1);
+        if (i === null) { const sel = fpSelectedIndex(wps); i = sel ? sel.i : null; }
+        if (i === null) return me ? { ppos: true, ident: 'PPOS', lat: me.lat, lon: me.lon, idx: null } : null;
+        const w = wps[i];
+        return { ppos: false, ident: w.ident || ('WPT' + (i + 1)), lat: Number(w.lat), lon: Number(w.lon), idx: i };
+    }
+    // inbound course (true): the course the route arrives at the fix on; present position: the present heading
+    function holdAutoCourse(fix) {
+        if (fix.ppos) return planeHeading() || 0;
+        const wps = fpWaypoints(), me = ownPos();
+        const prev = fix.idx > 0 ? wps[fix.idx - 1] : null;
+        const from = prev && distNm(prev, fix) > 0.5 ? prev : me;
+        if (!from || distNm(from, fix) < 0.5) return planeHeading() || 0;
+        return wrap360(bearingDeg(fix, from) + 180);
+    }
+    function holdLegFromCfg() {
+        const t = String(holdCfg().leg || '').trim().toUpperCase().replace(/\s+/g, '');
+        if (!t || t === 'AUTO') return { s: null, nm: null };
+        const nm = /^(\d+(?:\.\d+)?)NM$/.exec(t);
+        if (nm) { const v = parseFloat(nm[1]); return v >= 1 && v <= 30 ? { s: null, nm: v } : { s: null, nm: null }; }
+        const m = parseFloat(t);
+        return m >= 0.5 && m <= 5 ? { s: m * 60, nm: null } : { s: null, nm: null };
+    }
+    function holdStart() {
+        const A = ap();
+        if (!A || !A.on) { flash('hold'); log('HOLD: engage the autopilot first'); return; }
+        const fix = holdDefaultFix();
+        if (!fix) { flash('hold'); return; }
+        const cfg = holdCfg();
+        const mv = varAt(fix.lat, fix.lon);
+        const crsTxt = String(cfg.crs || '').trim();
+        const icTrue = /^\d{1,3}$/.test(crsTxt) && +crsTxt <= 360 ? wrap360(+crsTxt + mv) : holdAutoCourse(fix);
+        const leg = holdLegFromCfg();
+        if (S.loc !== 'off') { S.loc = 'off'; S.locPhase = null; }
+        const viaNav = !fix.ppos && S.lnav && fix.idx !== null && fix.idx >= S.lnavIdx;
+        S.hold = {
+            phase: 'APPROACH', fix, ic: icTrue, mv, dir: cfg.dir >= 0 ? 1 : -1, legS: leg.s, legNM: leg.nm,
+            outTime: leg.s || holdLegAuto(altFt() || 0), viaNav, fixIdx: viaNav ? fix.idx : null,
+            entry: null, entryPending: false, exitArmed: false, laps: 0, t0: performance.now(), phaseT: performance.now(),
+            timerOn: false, timerT: 0, estT: 0, inT: 0, inTimed: false, turnInDir: 1, lastAlong: null,
+            outGs: { s: 0, t: 0 }, inGs: { s: 0, t: 0 }, speedSaved: null, speedSet: null, lastErr: null
+        };
+        if (!viaNav) S.lnav = false;
+        if (viaNav && fix.idx > S.lnavIdx) log('HOLD: following the route to', fix.ident);
+        if (fix.ppos) holdEnterFromHere();
+        log('HOLD at', fix.ident, '· inbound', Math.round(wrap360(icTrue - mv)) + '°M (' + Math.round(icTrue) + '°T)', '·', S.hold.dir > 0 ? 'right' : 'left', 'turns ·',
+            leg.nm ? leg.nm + ' NM legs' : (S.hold.outTime / 60) + ' min legs', viaNav ? '· via NAV' : '· direct to the fix');
+    }
+    function holdEnterFromHere() {
+        const H = S.hold, trk = S.track !== null ? S.track : planeHeading();
+        H.entry = holdEntry(trk, H.ic, H.dir);
+        H.entryPending = H.entry !== 'DIRECT';
+        H.phase = { DIRECT: 'TURN_OUT', TEARDROP: 'TD_TURN', PARALLEL: 'PAR_TURN' }[H.entry];
+        H.phaseT = performance.now(); H.holdT = performance.now();
+        S.lnav = false;
+        log('HOLD: entering at', H.fix.ident, '-', H.entry.toLowerCase(), 'entry');
+    }
+    function holdCancel(why) {
+        const H = S.hold; if (!H) return;
+        holdRestoreSpeed();
+        S.hold = null; holdMapClear();
+        log('HOLD cancelled' + (why ? ' (' + why + ')' : ''));
+    }
+    function holdRestoreSpeed() {
+        const H = S.hold; if (!H || H.speedSaved === null) return;
+        if (S.tgt.speed === H.speedSet) { S.tgt.speed = H.speedSaved; const A = ap(); if (A && A.values) A.values.speed = H.speedSaved; writeDisplays(); }
+    }
+    function holdClick() {
+        if (!S.hold) return holdStart();
+        const H = S.hold;
+        if (H.phase === 'APPROACH') return holdCancel('pressed again before the fix');
+        H.exitArmed = !H.exitArmed;
+        log(H.exitArmed ? 'HOLD: exit armed - leaving at ' + H.fix.ident + ' on the inbound leg' : 'HOLD: exit cancelled, holding on');
+    }
+    // ICAO: leave from the fix on the inbound leg; "leave now" = straight on to the next waypoint
+    function holdExit(now) {
+        const H = S.hold; if (!H) return;
+        const wps = fpWaypoints(), me = ownPos();
+        let idx = H.fix.ppos ? -1 : wps.findIndex(w => Math.abs(w.lat - H.fix.lat) < 1e-4 && Math.abs(w.lon - H.fix.lon) < 1e-4);
+        holdRestoreSpeed();
+        const name = H.fix.ident;
+        S.hold = null; holdMapClear();
+        if (idx >= 0 && idx + 1 < wps.length && me) {
+            S.lnavIdx = idx + 1;
+            if (now) { S.lnavFrom = { lat: me.lat, lon: me.lon }; S.lnavFromIdx = idx + 1; S.lnavDirect = true; }
+            else { S.lnavFrom = null; S.lnavFromIdx = idx; S.lnavDirect = false; }
+            S.lnavXtkPrev = null; S.lnavTurning = false; S.lnav = true; S.lnavSelRef = (fpSelectedIndex(wps) || {}).ref || null;
+            log('HOLD: left' + (now ? '' : ' at ' + name) + ', NAV to #' + (idx + 2) + ' ' + (wps[idx + 1].ident || ''));
+        } else {
+            log('HOLD: left' + (now ? '' : ' at ' + name) + ', no next waypoint: autopilot stays on HDG');
+            const A = ap(); if (A) { const h = Math.round(planeHeading() || 0); S.tgt.course = h; A.values.course = h; writeDisplays(); }
+        }
+    }
+    function holdLeaveNow() { if (S.hold) { if (S.hold.phase === 'APPROACH') holdCancel('left before the fix'); else holdExit(true); } }
+    // wind from what the aircraft does on straight legs (ground vector - air vector)
+    function holdWind(H) {
+        const ph = planeHeading(), trk = S.track, gs = S.gsKts, tas = tasMs() / 0.514444;
+        if (ph === null || trk === null || !(gs > 30)) return;
+        const rate = H.lastHdg !== undefined ? Math.abs(angDiff(ph, H.lastHdg)) / Math.max(0.05, H.dtS || 0.1) : 99;
+        H.lastHdg = ph;
+        if (rate > 0.8) return;
+        const wE = gs * Math.sin(rad(trk)) - tas * Math.sin(rad(ph)), wN = gs * Math.cos(rad(trk)) - tas * Math.cos(rad(ph));
+        if (!S.holdWind) S.holdWind = { e: wE, n: wN };
+        else { const a = Math.min(1, (H.dtS || 0.1) / 20); S.holdWind.e += (wE - S.holdWind.e) * a; S.holdWind.n += (wN - S.holdWind.n) * a; }
+    }
+    function holdHdgFor(track) {                     // heading that gives this ground track in the measured wind
+        const w = S.holdWind; if (!w) return wrap360(track);
+        const tas = tasMs() / 0.514444, th = rad(track);
+        const cross = w.e * Math.cos(th) - w.n * Math.sin(th);
+        return wrap360(track + deg(Math.asin(clamp(-cross / tas, -0.7, 0.7))));
+    }
+    // command a heading; forced = turn direction (+1 right / -1 left) for turns that must go one way. Returns degrees still to turn.
+    function holdSteer(hdg, forced) {
+        const ph = planeHeading(); if (ph === null) return 999;
+        let rem, sign;
+        if (forced) { rem = wrap360(forced * (hdg - ph)); if (rem > 345) rem -= 360; sign = forced; }
+        else { const e = angDiff(hdg, ph); rem = Math.abs(e); sign = e >= 0 ? 1 : -1; }
+        const cmd = rem > 60 ? wrap360(ph + sign * 60) : wrap360(hdg);   // big turns: always pushed the right way round
+        const A = ap();
+        if (A) {
+            S.holdOwnMode = true;
+            try { if (A.mode !== 'HDG' && origSetMode) origSetMode.call(A, 'HDG'); } finally { S.holdOwnMode = false; }
+            A.values.course = Math.round(cmd * 10) / 10;
+            S.tgt.course = norm('course', cmd);
+        }
+        return Math.abs(rem);
+    }
+    function holdTick() {
+        const H = S.hold, A = ap();
+        const status = () => {
+            if (!S.hold) { setBtn('hold', 'off', '', 'Hold: click = hold at ' + holdFixName() + ' (right turns, ICAO legs) · right-click = settings'); return; }
+            const h = S.hold, ph = HOLD_PH[h.phase] || '';
+            let txt = h.phase === 'APPROACH' ? 'ARM' : ph;
+            if ((h.phase === 'OUTBOUND' || h.phase === 'TD_OUT' || h.phase === 'PAR_OUT') && h.timerOn) {
+                const tot = h.phase === 'OUTBOUND' ? h.outTime : (h.legS || holdLegAuto(altFt() || 0));
+                const left = Math.max(0, tot - (performance.now() - h.timerT) / 1000);
+                txt = h.legNM ? Math.max(0, h.legNM + (h.along || 0)).toFixed(1) + 'NM' : Math.floor(left / 60) + ':' + String(Math.floor(left % 60)).padStart(2, '0');
+            }
+            if (h.exitArmed) txt = 'EXIT';
+            const st = h.phase === 'APPROACH' || h.exitArmed ? 'armed' : 'captured';
+            const tip = 'Hold at ' + h.fix.ident + ' · inbound ' + Math.round(wrap360(h.ic - h.mv)) + '°M · ' + (h.dir > 0 ? 'R' : 'L') + ' turns · ' +
+                (h.legNM ? h.legNM + ' NM' : Math.round(h.outTime) + ' s out') + (h.entry ? ' · ' + h.entry.toLowerCase() + ' entry' : '') +
+                (h.laps ? ' · lap ' + (h.laps + 1) : '') + (h.lastErr !== null ? ' · inbound ' + (h.lastErr >= 0 ? '+' : '') + Math.round(h.lastErr) + ' s' : '') +
+                ' · click = ' + (h.phase === 'APPROACH' ? 'cancel' : h.exitArmed ? 'keep holding' : 'exit at the fix') + ' · shift+click = leave now · right-click = settings';
+            setBtn('hold', st, txt, tip);
+        };
+        if (!H) { status(); holdPanelUpdate(); return; }
+        if (!A || !A.on) { holdCancel('autopilot off'); status(); return; }
+        const me = ownPos(); if (!me) return;
+        const now = performance.now();
+        H.dtS = H.lastT ? clamp((now - H.lastT) / 1000, 0, 1) : 0; H.lastT = now;
+        if (H.dtS === 0) { status(); return; }
+        holdWind(H);
+        const d = distNm(me, H.fix), b = bearingDeg(me, H.fix);
+        const k = 60 * Math.cos(rad(H.fix.lat)), e = angDiff(me.lon, H.fix.lon) * k, n = (me.lat - H.fix.lat) * 60, th = rad(H.ic);
+        H.along = e * Math.sin(th) + n * Math.cos(th);           // + = past the fix along the inbound course
+        H.cross = e * Math.cos(th) - n * Math.sin(th);           // + = right of the inbound course
+        const alt = altFt() || 0, trk = S.track !== null ? S.track : planeHeading();
+        const gs = groundSpeedKts();
+        // ICAO holding speed, applied ~3 min before the fix (knots mode only)
+        const eta = d / Math.max(60, gs) * 3600;
+        const vmax = holdMaxSpeed(alt);
+        if (vmax && (H.phase !== 'APPROACH' || eta < 180) && (A.speedMode || 'knots') === 'knots' && S.tgt.speed > vmax) {
+            if (H.speedSaved === null) H.speedSaved = S.tgt.speed;
+            S.tgt.speed = vmax; H.speedSet = vmax; A.values.speed = vmax; writeDisplays();
+            log('HOLD: speed', vmax, 'kts (ICAO max at this altitude)');
+        }
+        const legT = H.legS || holdLegAuto(alt);
+        if (!H.legS && H.baseLeg && legT !== H.baseLeg) H.outTime = clamp(H.outTime * legT / H.baseLeg, 5, 400);
+        H.baseLeg = legT;
+        const O = wrap360(H.ic + 180), dir = H.dir;
+        const inbHdg = () => holdHdgFor(H.ic + clamp(-40 * H.cross, -45, 45));
+        const go = p => { H.phase = p; H.phaseT = now; };
+        switch (H.phase) {
+            case 'APPROACH': {
+                if (H.viaNav && !S.lnav) { H.viaNav = false; H.fixIdx = null; }      // NAV was switched off: fly direct
+                if (!H.viaNav) holdSteer(holdHdgFor(d > 0.5 ? b : (H.apprTrk !== undefined ? H.apprTrk : b)), 0);
+                if (d > 0.5) H.apprTrk = b;
+                const passed = (d < 1.5 && trk !== null && Math.abs(angDiff(b, trk)) > 90) || d < 0.15;
+                if (passed && (!H.viaNav || S.lnavIdx >= H.fixIdx)) holdEnterFromHere();
+                break;
+            }
+            case 'TURN_OUT':
+                if (holdSteer(holdHdgFor(O), dir) <= 3) { go('OUTBOUND'); H.timerOn = false; H.estT = now; }
+                break;
+            case 'OUTBOUND':
+                holdSteer(holdHdgFor(O), 0);
+                if (!H.timerOn) { if (H.along <= 0 || now - H.estT > 45000) { H.timerOn = true; H.timerT = now; H.outGs = { s: 0, t: 0 }; } }
+                else {
+                    H.outGs.s += gs * H.dtS; H.outGs.t += H.dtS;
+                    if (H.legNM ? -H.along >= H.legNM : (now - H.timerT) / 1000 >= H.outTime) { go('TURN_IN'); H.turnInDir = dir; }
+                }
+                break;
+            case 'TD_TURN':
+                if (holdSteer(holdHdgFor(O - dir * 30), 0) <= 3) { go('TD_OUT'); H.timerOn = true; H.timerT = now; }
+                break;
+            case 'TD_OUT':
+                holdSteer(holdHdgFor(O - dir * 30), 0);
+                if (H.legNM ? -H.along >= H.legNM : (now - H.timerT) / 1000 >= legT) { go('TURN_IN'); H.turnInDir = dir; }
+                break;
+            case 'PAR_TURN':
+                if (holdSteer(holdHdgFor(O), 0) <= 3) { go('PAR_OUT'); H.timerOn = true; H.timerT = now; }
+                break;
+            case 'PAR_OUT':
+                holdSteer(holdHdgFor(O), 0);
+                if (H.legNM ? -H.along >= H.legNM : (now - H.timerT) / 1000 >= legT) { go('TURN_IN'); H.turnInDir = -dir; }
+                break;
+            case 'TURN_IN':
+                if (holdSteer(inbHdg(), H.turnInDir) <= 3) {
+                    go('INBOUND'); H.inT = now; H.lastAlong = null; H.inTimed = !H.entryPending && !H.legNM; H.inGs = { s: 0, t: 0 };
+                }
+                break;
+            case 'INBOUND': {
+                holdSteer(inbHdg(), 0);
+                H.inGs.s += gs * H.dtS; H.inGs.t += H.dtS;
+                const crossed = H.lastAlong === null ? H.along >= 0 : (H.lastAlong < 0 && H.along >= 0);
+                H.lastAlong = H.along;
+                if (crossed) {
+                    if (H.inTimed) {
+                        const err = (now - H.inT) / 1000 - legT;           // inbound leg should take exactly the leg time
+                        H.lastErr = err;
+                        const gO = H.outGs.t > 5 ? H.outGs.s / H.outGs.t : 0, gI = H.inGs.t > 5 ? H.inGs.s / H.inGs.t : 0;
+                        const ratio = gO > 30 && gI > 30 ? gI / gO : 1;      // outbound seconds buy inbound seconds at this ratio
+                        H.outTime = clamp(H.outTime - err * ratio, Math.max(5, H.outTime * 0.4), Math.min(400, H.outTime * 1.8));
+                    }
+                    H.entryPending = false; H.entry = null; H.laps++;
+                    if (H.exitArmed) { holdExit(false); status(); return; }
+                    go('TURN_OUT'); H.timerOn = false;
+                }
+                break;
+            }
+        }
+        if (H.phase !== 'APPROACH' && now - H.phaseT > 900000) holdCancel('stalled in ' + H.phase);
+        status();
+        holdMapDraw();
+        holdPanelUpdate();
+    }
+    function holdFixName() { const f = holdDefaultFix(); return f ? f.ident : '(no fix)'; }
+
+    // ---- the hold on GeoFS's map (Leaflet), scaled to the real turn radius and leg length
+    function holdMapClear() { try { if (S.holdMap) { S.holdMap.line.remove(); S.holdMap.dot.remove(); } } catch (e) {} S.holdMap = null; }
+    function holdMapDraw() {
+        const H = S.hold, Lf = window.L;
+        let m = null; try { m = geofs.api.map._map; } catch (e) {}
+        if (!H || !Lf || !m || H.phase === 'APPROACH') return holdMapClear();
+        const gs = Math.max(100, groundSpeedKts()), rate = deg(9.81 * Math.tan(rad(navBankDeg())) * turnK() / tasMs());
+        const r = clamp(gs / 3600 / rad(Math.max(0.5, rate)), 0.3, 10), L = H.legNM || clamp(gs * (H.legS || holdLegAuto(altFt() || 0)) / 3600, 0.5, 30);
+        const key = [H.fix.lat, H.fix.lon, H.ic, H.dir, r.toFixed(1), L.toFixed(1)].join('|');
+        if (S.holdMap && S.holdMap.key === key && S.holdMap.line._map === m) return;
+        holdMapClear();
+        const pts = [], t = rad(H.ic), kk = 60 * Math.cos(rad(H.fix.lat)) || 1e-6, dir = H.dir;
+        const put = (x, y) => { const e = x * Math.cos(t) + y * Math.sin(t), n = -x * Math.sin(t) + y * Math.cos(t); pts.push([H.fix.lat + n / 60, H.fix.lon + e / kk]); };
+        put(0, -L); put(0, 0);
+        for (let i = 1; i <= 18; i++) { const a = Math.PI * i / 18; put(dir * r * (1 - Math.cos(a)), r * Math.sin(a)); }
+        put(2 * r * dir, -L);
+        for (let i = 1; i <= 18; i++) { const a = Math.PI * i / 18; put(dir * r * (1 + Math.cos(a)), -L - r * Math.sin(a)); }
+        try {
+            S.holdMap = { key, line: Lf.polyline(pts, { color: '#3ee6d6', weight: 3, opacity: 0.9, interactive: false }).addTo(m),
+                          dot: Lf.circleMarker([H.fix.lat, H.fix.lon], { radius: 5, color: '#e8f1f6', weight: 2, fillColor: '#0b1118', fillOpacity: 1, interactive: false }).addTo(m) };
+        } catch (e) { holdMapClear(); }
+    }
+
+    // ---- hold settings (right-click on HOLD): fix, inbound course (°M, empty = along the route), turns, leg
+    function holdPanelToggle() {
+        const wrap = $('#geofs-applus-pads'); if (!wrap) return;
+        let P = $('#applus-hold-panel');
+        if (P) { P.remove(); return; }
+        P = document.createElement('div');
+        P.id = 'applus-hold-panel';
+        P.innerHTML = '<div class="hp-t">HOLD</div>' +
+            '<label>Fix<select id="hp-fix"></select></label>' +
+            '<label>Inbound °M<input id="hp-crs" maxlength="3" placeholder="route"></label>' +
+            '<label>Turns<span class="hp-seg"><a data-d="1">R</a><a data-d="-1">L</a></span></label>' +
+            '<label>Leg<input id="hp-leg" placeholder="AUTO, 1.5 or 5NM"></label>' +
+            '<div class="hp-b"><a id="hp-go">ENTER</a><a id="hp-x">CLOSE</a></div><div id="hp-msg"></div>';
+        wrap.appendChild(P);
+        ['mousedown', 'mouseup', 'click', 'keydown', 'keyup', 'keypress', 'wheel', 'pointerdown', 'pointerup', 'dblclick'].forEach(ev => P.addEventListener(ev, e => e.stopPropagation()));
+        const cfg = holdCfg();
+        const sel = P.querySelector('#hp-fix');
+        const wps = fpWaypoints();
+        sel.innerHTML = '<option value="auto">Active wpt</option>' +
+            wps.map((w, i) => '<option value="' + i + '">' + (i + 1) + '  ' + (w.ident || 'WPT') + '</option>').join('') + '<option value="ppos">Present position</option>';
+        sel.value = String(cfg.fix);
+        const crs = P.querySelector('#hp-crs'), leg = P.querySelector('#hp-leg');
+        crs.value = cfg.crs || ''; leg.value = cfg.leg || '';
+        const setDir = d => { cfg.dir = d; P.querySelectorAll('.hp-seg a').forEach(a => a.classList.toggle('on', +a.dataset.d === d)); };
+        setDir(cfg.dir >= 0 ? 1 : -1);
+        P.querySelectorAll('.hp-seg a').forEach(a => a.addEventListener('click', () => setDir(+a.dataset.d)));
+        const store = () => { cfg.fix = sel.value; cfg.crs = crs.value.trim(); cfg.leg = leg.value.trim(); try { localStorage.setItem('applus_hold', JSON.stringify({ dir: cfg.dir, leg: cfg.leg })); } catch (e) {} };
+        [sel, crs, leg].forEach(x => x.addEventListener('change', store));
+        P.querySelector('#hp-go').addEventListener('click', () => {
+            store();
+            if (S.hold) holdCancel('new hold');
+            holdStart();
+            if (S.hold) P.remove();
+        });
+        P.querySelector('#hp-x').addEventListener('click', () => { store(); P.remove(); });
+        holdPanelUpdate();
+    }
+    function holdPanelUpdate() {
+        const P = $('#applus-hold-panel'); if (!P) return;
+        const f = holdDefaultFix(), msg = P.querySelector('#hp-msg'), crs = P.querySelector('#hp-crs');
+        if (f && document.activeElement !== crs && !crs.value) crs.placeholder = 'route ' + String(Math.round(wrap360(holdAutoCourse(f) - varAt(f.lat, f.lon))) % 360 || 360).padStart(3, '0');
+        const vmax = holdMaxSpeed(altFt() || 0);
+        if (msg) msg.textContent = (f ? f.ident + ' ' + distNm(ownPos() || f, f).toFixed(1) + ' NM · ' : '') + 'max ' + (vmax ? vmax + ' kts' : 'M0.83');
+        const go = P.querySelector('#hp-go'); if (go) go.textContent = S.hold ? 'NEW HOLD' : 'ENTER';
+    }
+
+    // console: GEOFS_APPLUS.hold() / .holdExit() / .holdLeave() / .holdCancel(); settings in GEOFS_APPLUS.holdCfg
+    S.hold_ = { start: () => holdStart(), click: () => holdClick(), leave: () => holdLeaveNow(), cancel: () => holdCancel('console'), cfg: () => holdCfg() };
     function hookAutopilot() {
         const A = ap();
         if (!A || S.hooked || typeof A.turnOn !== 'function' || !A.values) return;
@@ -1302,11 +1834,17 @@
             const o = A[FIELDS[f]];
             if (typeof o !== 'function') return;
             A[FIELDS[f]] = function (v) {
+                // FL mode: a value typed in the panel is a flight level (GeoFS's own handler passes it on as feet)
+                if (f === 'altitude' && S.altMode === 'fl' && Number(v) > 0 && Number(v) < 1000 && performance.now() - (S.userPanelT || -1e9) < 1500) {
+                    v = flToFt(Number(v)); arguments[0] = v;
+                }
                 // flight-plan waypoint values (ALT / SPD / V/S) are notes only: ignored when a waypoint becomes active
                 if (f === 'verticalSpeed' && S.step && !S.inTurnOn) { writeDisplays(); return; }   // STEP: V/S is locked
                 if (f !== 'course' && !S.inTurnOn && CFG.FP_VALUES_ARE_NOTES) {
                     const userNow = performance.now() - (S.userPanelT || -1e9) < 1500;
-                    if (!userNow && (fpActivationCall() || fpValueMatch(f, v))) {
+                    // ALT / SPD 0 never comes from you (only from an airport or an empty waypoint in the flight plan)
+                    const zero = (f === 'altitude' || f === 'speed') && !(Number(v) > 0);
+                    if (!userNow && (zero || fpActivationCall() || fpValueMatch(f, v))) {
                         if (S.fpIgnLog !== f + v) { S.fpIgnLog = f + v; log('flight plan', f, v, 'ignored (waypoint values are notes only)'); }
                         writeDisplays();
                         return;
@@ -1321,12 +1859,14 @@
         origSetMode = A.setMode;
         A.setMode = MY.setMode = function (mode) {
             if (String(mode).toUpperCase() === 'NAV') {
+                if (S.hold && !S.holdOwnMode) holdCancel('NAV selected');
                 if (!startLNAV()) { const b = $('.geofs-autopilot-NAV'); if (b) { b.style.outline = '2px solid #ff4a3d'; setTimeout(() => b.style.outline = '', 500); } }
                 return origSetMode.call(this, 'HDG');
             }
             // NAV only ends when YOU press HDG (or type a heading); GeoFS itself switching to HDG when the
             // flight plan moves to the next waypoint no longer turns NAV off
             if (S.lnav && performance.now() - (S.userHdgT || -1e9) > 800) return origSetMode.call(this, 'HDG');
+            if (S.hold && !S.holdOwnMode && performance.now() - (S.userHdgT || -1e9) <= 800) holdCancel('HDG selected');
             if (S.lnav) log('NAV off: HDG selected');
             S.lnav = false;
             return origSetMode.apply(this, arguments);
@@ -1350,8 +1890,13 @@
                     if (wasSet[f] && keep[f] !== null) v = keep[f];
                     else if (f === 'verticalSpeed') v = Math.round((Number(av().verticalSpeed) || 0) / 100) * 100;
                     else if (f === 'altitude') v = Math.round((Number(this.values.altitude) || altFt() || 0) / 100) * 100;
-                    else if (f === 'course') v = norm('course', this.values.course !== null && this.values.course !== undefined ? this.values.course : planeHeading());
-                    else v = norm('speed', this.values.speed !== null && this.values.speed !== undefined ? this.values.speed : av().kias);
+                    else if (f === 'course') v = norm('course', planeHeading() !== null ? planeHeading() : this.values.course);   // not set yet: the present heading
+                    else {                                                    // not set yet (or 0): the present speed
+                        const gv = Number(this.values.speed);
+                        if (gv > 0) v = norm('speed', gv);
+                        else if ((this.speedMode || 'knots') === 'mach') { const kias = Number(av().kias) || 0; v = norm('speed', kias > 50 ? convertSpeed(kias, true) : 0.78); }
+                        else v = norm('speed', Math.round(Number(av().kias) || 250));
+                    }
                     if (v === null || v === undefined || !isFinite(v)) return;
                     S.tgt[f] = norm(f, v); S.set[f] = true;
                     this.values[f] = S.tgt[f];
@@ -1703,7 +2248,7 @@
             a.v = rate > 0 ? a.v + clamp(want - a.v, -rate * dt, rate * dt) : want;
             cmd[k] = a.v; c[k] = a.v;
             if (k === 'pitch' && typeof cmd.rawPitch === 'number') { cmd.rawPitch = a.v; c.rawPitch = a.v; }
-            if (CFG.GUARD && L) guardAxis(L, axis, a, now);
+            if (CFG.GUARD && L && (axis === 'p' || CFG.GUARD_ROLL)) guardAxis(L, axis, a, now);
         });
     }
 
@@ -1942,8 +2487,8 @@
         if (quiet && a.ext.length >= CFG.GUARD_EXTREMES) {
             let ok = true;
             for (let i = 1; i < a.ext.length; i++) { const half = (a.ext[i] - a.ext[i - 1]) / 1000; if (half < 0.25 || half > 5) { ok = false; break; } }
-            if (ok && now - (L[lastKey] || 0) > CFG.GUARD_COOLDOWN_S * 1000 && L[key] > CFG.GUARD_FLOOR + 1e-6) {
-                L[key] = Math.max(CFG.GUARD_FLOOR, L[key] * (1 - CFG.GUARD_STEP));
+            if (ok && now - (L[lastKey] || 0) > CFG.GUARD_COOLDOWN_S * 1000 && L[key] > (axis === 'r' ? CFG.GUARD_FLOOR_ROLL : CFG.GUARD_FLOOR) + 1e-6) {
+                L[key] = Math.max(axis === 'r' ? CFG.GUARD_FLOOR_ROLL : CFG.GUARD_FLOOR, L[key] * (1 - CFG.GUARD_STEP));
                 L['cap' + axis] = L[key];            // it see-sawed above this level: do not climb back over it this session
                 L[lastKey] = now; a.ext = [];
                 log('sensitivity: ' + (axis === 'p' ? 'pitch' : 'roll') + ' see-saw, softened to ' + Math.round(L[key] * 100) + '%');
@@ -2018,7 +2563,7 @@
 
     // ------------------------------------------------------------ main tick (UI + slow logic)
     function tick() {
-        hookAutopilot(); hookControls(); buildButtons(); bindInputs(); extendILSRange(); layoutButtons();
+        hookAutopilot(); hookControls(); buildButtons(); bindInputs(); buildAltSwitch(); extendILSRange(); layoutButtons();
         const A = ap(); if (!A || !S.hooked) return;
         // AP switched off without turnOff (GeoFS or another script cleared .on): clean up the same way
         if (S.wasOn && !A.on) { S.wasOn = false; S.apOffT = performance.now(); apOffCleanup('AP went off (not via turnOff)'); }
@@ -2046,12 +2591,7 @@
             else setBtn('gs', S.gs, S.gs === 'armed' ? 'ARM' : 'CAP', gsTip);
         }
 
-        {
-            const bs = bankSel();
-            setBtn('bank', 'off', bs ? bs + '°' : 'AUTO',
-                (bs ? 'HDG turns at max ' + bs + '° bank' : 'AUTO: HDG turns at ~' + CFG.TURN_RATE_DEG_S + '°/s, bank chosen for the speed and altitude') +
-                ' (NAV and LOC always AUTO). Click: next, right-click: previous');
-        }
+        try { holdTick(); } catch (e) { console.warn('[AP+] hold', e); }
         setBtn('step', S.step ? 'captured' : 'off', S.step ? 'ON' : '',
             S.step ? 'Step climbs ON: a higher flight-plan ALT is flown at +' + CFG.STEP_CLIMB_VS + ' fpm (no descents)'
                    : 'Step climbs OFF: flight-plan ALT / SPD / V/S are notes only');
@@ -2075,5 +2615,6 @@
     }, true));
     setInterval(() => { try { tick(); } catch (e) { console.warn('[AP+]', e); } }, CFG.TICK_MS);
     S.ready = true;
-    log('loaded v1.9.7');
+    log('loaded v2.0.6');
 })();
+});
